@@ -131,6 +131,18 @@ async fn a_name_is_searched_and_months_are_grouped() {
 }
 
 #[tokio::test]
+async fn a_name_is_found_whichever_way_round_it_is_written() {
+    let state = paying_shop().await;
+    for typed in ["Dupont Jean", "jean dupont", "  Dup  Je "] {
+        let wanted = spec(json!({ "dataset": "clients", "columns": ["client"], "where": [{ "field": "client", "op": "contains", "value": typed }] }));
+        let table = run(&state.data_dir, &wanted).await.unwrap();
+        assert_eq!(table.rows, [[who("c-dupont", "Dupont Jean")]], "{typed:?}");
+    }
+    let none = spec(json!({ "dataset": "clients", "columns": ["client"], "where": [{ "field": "client", "op": "contains", "value": "Jean Martin" }] }));
+    assert!(run(&state.data_dir, &none).await.unwrap().rows.is_empty(), "every word must be there");
+}
+
+#[tokio::test]
 async fn what_the_model_writes_never_becomes_sql() {
     let state = paying_shop().await;
     // A value that would end the statement is only a value.

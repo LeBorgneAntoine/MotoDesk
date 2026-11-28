@@ -695,7 +695,7 @@ async fn a_question_about_the_shop_is_answered_with_a_page_and_no_name_leaves_th
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].body["provider"], json!({ "data_collection": "deny" }));
     let offered: Vec<&str> = calls[0].body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(offered, ["query", "show_page"]);
+    assert_eq!(offered, ["query", "show_page", "propose"]);
     calls.iter().for_each(|call| holds_no_one(&call.body));
 
     // The model was given the call it made, then its result.
@@ -988,5 +988,205 @@ async fn every_row_of_an_answer_can_be_taken_for_a_file() {
     assert_eq!(table["row_count"], 2);
     assert_eq!(model.calls().len(), asked);
     assert_eq!(get(format!("/api/assistant/artifacts/{id}/sources/q9")).await.unwrap().status(), 404);
+    desk.close();
+}
+
+// ---- what the assistant may change --------------------------------------------------------------
+
+/// Decide a proposal as the buttons of the canvas do; the page as it then reads.
+async fn decide(desk: &Desk, proposal: &str, what: &str) -> (u16, Value) {
+    let res = desk
+        .call(reqwest::Method::POST, &format!("/api/assistant/proposals/{proposal}/{what}"))
+        .send()
+        .await
+        .unwrap();
+    (res.status().as_u16(), res.json().await.unwrap())
+}
+
+fn pages(events: &[Value]) -> Vec<&Value> {
+    events.iter().filter(|e| e["type"] == "page").map(|e| &e["page"]).collect()
+}
+
+async fn count(desk: &Desk, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(&desk.state.db).await.unwrap()
+}
+
+/// A client with a phone and notes, made the way the screen makes one.
+async fn a_client(desk: &Desk) -> String {
+    let res = desk
+        .call(reqwest::Method::POST, "/api/clients")
+        .json(&json!({ "first_name": "Jean", "last_name": "Dupont", "phone": "06 11 22 33 44", "notes": "Fidèle" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    res.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_change_is_only_proposed_until_a_person_confirms_it() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    let id = a_client(&desk).await;
+    allow(&desk, "protected").await;
+
+    model.will_answer(calling("query", json!({ "dataset": "clients", "columns": ["client", "phone"] })));
+    model.will_answer(calling(
+        "propose",
+        json!({ "action": "update_client", "target": { "source": "q1", "row": 0 }, "fields": { "phone": "07 99 88 77 66" } }),
+    ));
+    model.will_answer(saying(&["Voici la modification à confirmer."]));
+    let events = desk.chat(None, "Change son numéro en 07 99 88 77 66").await;
+
+    let page = pages(&events)[0];
+    let block = &page["blocks"][0];
+    assert_eq!(block["type"], "proposal");
+    assert_eq!(block["title"], "Modifier le client Dupont Jean");
+    assert_eq!(block["status"], "pending");
+    assert_eq!(block["changes"], json!([{ "label": "Téléphone", "before": "06 11 22 33 44", "after": "07 99 88 77 66" }]));
+    // Nothing is written, and the model was told so, without the client's name.
+    let phone = "SELECT COUNT(*) FROM clients WHERE phone = '07 99 88 77 66'";
+    assert_eq!(count(&desk, phone).await, 0);
+    let told = model.calls()[2].body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(told.contains("rien n'est écrit"), "{told}");
+    model.calls().iter().for_each(|call| assert!(!call.body.to_string().contains("Dupont")));
+
+    // Meanwhile someone else writes the e-mail: confirming the phone must not undo it.
+    sqlx::query("UPDATE clients SET email = 'jean@example.fr'").execute(&desk.state.db).await.unwrap();
+    let changes = "SELECT COUNT(*) FROM change_log WHERE entity_type = 'client' AND op = 'update'";
+    let before = count(&desk, changes).await;
+    let proposal = block["id"].as_str().unwrap();
+    let (status, artifact) = decide(&desk, proposal, "confirm").await;
+    assert_eq!(status, 200);
+    let done = &artifact["payload"]["blocks"][0];
+    assert_eq!((done["status"].as_str(), done["record"]["id"].as_str()), (Some("applied"), Some(id.as_str())));
+    // Through the screen's own route: the other fields are untouched and the change replicates.
+    assert_eq!(count(&desk, phone).await, 1);
+    assert_eq!(
+        count(&desk, "SELECT COUNT(*) FROM clients WHERE notes = 'Fidèle' AND first_name = 'Jean' AND email = 'jean@example.fr'").await,
+        1
+    );
+    assert_eq!(count(&desk, changes).await, before + 1);
+
+    // A second click does nothing.
+    assert_eq!(decide(&desk, proposal, "confirm").await.0, 409);
+    assert_eq!(count(&desk, changes).await, before + 1);
+
+    // The next message tells the model what became of it.
+    model.will_answer(saying(&["Bien."]));
+    desk.chat(Some(events[0]["conversation_id"].as_str().unwrap()), "Merci").await;
+    let history = model.calls().last().unwrap().body["messages"][2]["content"].as_str().unwrap().to_string();
+    assert!(history.ends_with("[Proposition update_client : confirmée et faite]"), "{history}");
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_refused_or_outdated_proposal_changes_nothing() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    a_client(&desk).await;
+    allow(&desk, "protected").await;
+    let change = |phone: &str| {
+        json!({ "action": "update_client", "target": { "source": "q1", "row": 0 }, "fields": { "phone": phone } })
+    };
+
+    model.will_answer(calling("query", json!({ "dataset": "clients", "columns": ["client"] })));
+    model.will_answer(calling("propose", change("07 00 00 00 01")));
+    model.will_answer(calling("propose", change("07 00 00 00 02")));
+    // Not offered, whatever it is called.
+    model.will_answer(calling("propose", json!({ "action": "delete_client", "target": { "source": "q1", "row": 0 } })));
+    model.will_answer(calling("propose", json!({ "action": "validate_invoice" })));
+    model.will_answer(calling("propose", json!({ "action": "update_client", "target": { "source": "q1", "row": 0 }, "fields": { "credit_limit_cents": 1 } })));
+    model.will_answer(saying(&["Voilà."]));
+    let events = desk.chat(None, "Change son numéro").await;
+    let ids: Vec<String> = pages(&events).iter().map(|p| p["blocks"][0]["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids.len(), 2);
+    let failed = events.iter().filter(|e| e["type"] == "step" && e["state"] == "failed").count();
+    assert_eq!(failed, 3);
+
+    let (_, rejected) = decide(&desk, &ids[0], "reject").await;
+    assert_eq!(rejected["payload"]["blocks"][0]["status"], "rejected");
+    assert_eq!(decide(&desk, &ids[0], "confirm").await.0, 409);
+
+    // The record moved on since the proposal was made.
+    sqlx::query("UPDATE clients SET phone = '06 00 00 00 99'").execute(&desk.state.db).await.unwrap();
+    let (status, outdated) = decide(&desk, &ids[1], "confirm").await;
+    assert_eq!(status, 200);
+    assert_eq!(outdated["payload"]["blocks"][0]["status"], "failed");
+    assert!(outdated["payload"]["blocks"][0]["error"].as_str().unwrap().contains("a changé depuis"));
+    assert_eq!(count(&desk, "SELECT COUNT(*) FROM clients WHERE phone = '06 00 00 00 99'").await, 1);
+
+    assert_eq!(decide(&desk, "nothing", "confirm").await.0, 404);
+    desk.close();
+}
+
+#[tokio::test]
+async fn every_kind_of_change_can_be_proposed_and_confirmed() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    allow(&desk, "protected").await;
+    // One exchange: what the model asks, then every proposal it made is confirmed.
+    async fn run(desk: &Desk, model: &StandIn, calls: Vec<(&str, Value)>) -> Vec<Value> {
+        for (name, arguments) in calls {
+            model.will_answer(calling(name, arguments));
+        }
+        model.will_answer(saying(&["Fait."]));
+        let events = desk.chat(None, "Vas-y").await;
+        let told: Vec<&str> = events.iter().filter(|e| e["state"] == "failed").map(|e| e["label"].as_str().unwrap()).collect();
+        assert!(told.is_empty(), "{told:?} {}", model.calls().last().unwrap().body["messages"].as_array().unwrap().last().unwrap());
+        let mut done = Vec::new();
+        for page in pages(&events) {
+            let block = &page["blocks"][0];
+            if block["type"] != "proposal" {
+                continue;
+            }
+            let (status, artifact) = decide(desk, block["id"].as_str().unwrap(), "confirm").await;
+            assert_eq!(status, 200);
+            let after = artifact["payload"]["blocks"][0].clone();
+            assert_eq!(after["status"], "applied", "{after}");
+            done.push(after);
+        }
+        done
+    }
+
+    run(&desk, &model, vec![
+        ("propose", json!({ "action": "create_client", "fields": { "last_name": "Martin", "first_name": "Léa", "phone": "06 55 66 77 88" } })),
+        ("propose", json!({ "action": "create_product", "fields": { "name": "Bougie", "selling_price": 8.9, "vat_rate": 20, "low_stock_threshold": 2 } })),
+    ])
+    .await;
+    assert_eq!(count(&desk, "SELECT selling_price_ttc_cents FROM products WHERE name = 'Bougie' AND vat_rate_bp = 2000").await, 890);
+
+    run(&desk, &model, vec![
+        ("query", json!({ "dataset": "clients", "columns": ["client"] })),
+        ("query", json!({ "dataset": "products", "columns": ["product"] })),
+        ("propose", json!({ "action": "create_vehicle", "client": { "source": "q1" }, "fields": { "make": "Honda", "model": "CB 500", "year": 2024, "plate_number": "AB-123-CD" } })),
+        ("propose", json!({ "action": "stock_movement", "target": { "source": "q2" }, "fields": { "quantity": 5, "reason": "Livraison" } })),
+        ("propose", json!({ "action": "update_product", "target": { "source": "q2" }, "fields": { "selling_price": 9.5 } })),
+        ("propose", json!({ "action": "create_quote", "client": { "source": "q1" }, "lines": [{ "product": { "source": "q2" }, "quantity": 2 }, { "label": "Pose", "unit_price_ttc": 30 }] })),
+    ])
+    .await;
+    assert_eq!(count(&desk, "SELECT COUNT(*) FROM vehicles WHERE make = 'Honda' AND year = 2024").await, 1);
+    assert_eq!(count(&desk, "SELECT stock_milli FROM products WHERE name = 'Bougie'").await, 5000);
+    assert_eq!(count(&desk, "SELECT selling_price_ttc_cents FROM products WHERE name = 'Bougie'").await, 950);
+    assert_eq!(count(&desk, "SELECT low_stock_threshold FROM products WHERE name = 'Bougie'").await, 2);
+    // A draft quote, with no number yet; the price of the product is the one it had when proposed.
+    assert_eq!(count(&desk, "SELECT total_ttc_cents FROM sales WHERE status = 'quote' AND reference IS NULL AND locked_at IS NULL").await, 4780);
+
+    run(&desk, &model, vec![
+        ("query", json!({ "dataset": "clients", "columns": ["client"] })),
+        ("query", json!({ "dataset": "vehicles", "columns": ["vehicle"] })),
+        ("propose", json!({ "action": "create_order", "client": { "source": "q1" }, "vehicle": { "source": "q2" }, "fields": { "label": "Révision", "promised_at": "2026-12-02", "planned_hours": 1.5 } })),
+        ("propose", json!({ "action": "update_vehicle", "target": { "source": "q2" }, "fields": { "odometer_value": 12000 } })),
+    ])
+    .await;
+    assert_eq!(count(&desk, "SELECT COUNT(*) FROM vehicles WHERE odometer_value = 12000 AND plate_number = 'AB-123-CD' AND client_id IS NOT NULL").await, 1);
+
+    let done = run(&desk, &model, vec![
+        ("query", json!({ "dataset": "workshop_orders", "columns": ["order", "status"] })),
+        ("propose", json!({ "action": "update_order", "target": { "source": "q1" }, "fields": { "status": "in_progress" } })),
+    ])
+    .await;
+    assert_eq!(done[0]["changes"], json!([{ "label": "État", "before": "En attente", "after": "En cours" }]));
+    assert_eq!(count(&desk, "SELECT COUNT(*) FROM workshop_orders WHERE status = 'in_progress' AND label = 'Révision' AND vehicle_id IS NOT NULL").await, 1);
     desk.close();
 }

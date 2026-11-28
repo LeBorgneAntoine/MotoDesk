@@ -87,6 +87,18 @@ pub enum Block {
         question: String,
         choices: Vec<String>,
     },
+    /// A change the assistant proposes: nothing is written until someone confirms it.
+    Proposal {
+        id: String,
+        title: String,
+        changes: Vec<Change>,
+        status: Decision,
+        #[serde(default)]
+        error: Option<String>,
+        /// What was made or changed, once applied.
+        #[serde(default)]
+        record: Option<Made>,
+    },
     /// An invoice, a quote or a credit note, shown as it looks.
     Document {
         sale: String,
@@ -96,6 +108,41 @@ pub enum Block {
         #[serde(deserialize_with = "known_columns")]
         columns: Vec<Vec<Block>>,
     },
+}
+
+/// One line of what a proposal would change.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Change {
+    pub label: String,
+    /// `None` for what does not exist yet.
+    #[serde(default)]
+    pub before: Option<String>,
+    pub after: String,
+}
+
+/// Where a proposal stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Pending,
+    Applied,
+    Rejected,
+    /// Confirmed, and refused by the application: `error` says why.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Made {
+    pub kind: String,
+    pub id: String,
+    pub label: String,
+}
+
+impl Page {
+    /// The proposal a page asks to confirm and has not been answered.
+    pub fn waiting(&self) -> bool {
+        self.blocks.iter().any(|block| matches!(block, Block::Proposal { status: Decision::Pending, .. }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

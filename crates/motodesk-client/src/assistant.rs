@@ -143,6 +143,23 @@ pub enum SheetValue {
     Text(String),
 }
 
+/// Run a proposal the person confirmed. Its page comes back saying what happened.
+pub async fn confirm_proposal(client: &Client, proposal_id: &str) -> ApiResult<Artifact> {
+    decide(client, proposal_id, "confirm").await
+}
+
+/// Refuse a proposal: nothing is written.
+pub async fn reject_proposal(client: &Client, proposal_id: &str) -> ApiResult<Artifact> {
+    decide(client, proposal_id, "reject").await
+}
+
+async fn decide(client: &Client, proposal_id: &str, what: &str) -> ApiResult<Artifact> {
+    let dto: ArtifactDto = client
+        .post(format!("/api/assistant/proposals/{}/{what}", encode(proposal_id)), &serde_json::json!({}))
+        .await?;
+    artifact_from(dto).ok_or_else(|| ApiError::new(502, "invalid_response", "La proposition ne peut pas être affichée."))
+}
+
 /// The largest picture the canvas reads.
 const PICTURE_MAX: usize = 15 * 1024 * 1024;
 

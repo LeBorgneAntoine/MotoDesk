@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::local_server::assistant::access::{self, Access, DataAccess};
+use crate::local_server::assistant::actions::{self, Api};
 use crate::local_server::assistant::agent::{self, AgentEvent, Run};
 use crate::local_server::assistant::mask::Vault;
 use crate::local_server::assistant::query::{self, Table};
@@ -41,6 +42,8 @@ pub fn router() -> Router<SharedState> {
         .route("/api/assistant/conversations/:id/stop", post(stop_answer))
         .route("/api/assistant/artifacts/:id/refresh", post(refresh_page))
         .route("/api/assistant/artifacts/:id/sources/:source", get(whole_source))
+        .route("/api/assistant/proposals/:id/confirm", post(confirm_proposal))
+        .route("/api/assistant/proposals/:id/reject", post(reject_proposal))
         .route("/api/assistant/conversations", get(list_conversations))
         .route(
             "/api/assistant/conversations/:id",
@@ -248,6 +251,45 @@ async fn get_sent(
     Ok(Json(assistant::sent_for_message(&state.db, &id).await?))
 }
 
+/// The service's own routes, as the assistant's proposals read and write through them.
+fn own_api(state: &SharedState) -> Api {
+    Api { router: crate::local_server::loopback_api(state.clone()), token: state.local_token.clone() }
+}
+
+/// Run what a person confirmed. This route is the only way a proposal is ever run.
+async fn confirm_proposal(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> LocalResult<Json<ArtifactRow>> {
+    local_accounts::session_user(&state.db)
+        .await?
+        .ok_or(LocalError::Unauthorized)?;
+    let decided = assistant::take_proposal(&state.db, &id).await?;
+    let outcome = if decided.expired {
+        Err("Cette proposition date de plus d'un jour : demandez-la de nouveau.".to_string())
+    } else {
+        actions::apply(&own_api(&state), &decided.request).await
+    };
+    let (status, error, record) = match &outcome {
+        Ok(record) => ("applied", None, Some(record)),
+        Err(why) => ("failed", Some(why.as_str()), None),
+    };
+    let (title, payload) = assistant::close_proposal(&state.db, &id, &decided.artifact_id, status, error, record).await?;
+    Ok(Json(ArtifactRow { id: decided.artifact_id, title, kind: "page".into(), payload }))
+}
+
+async fn reject_proposal(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> LocalResult<Json<ArtifactRow>> {
+    local_accounts::session_user(&state.db)
+        .await?
+        .ok_or(LocalError::Unauthorized)?;
+    let decided = assistant::take_proposal(&state.db, &id).await?;
+    let (title, payload) = assistant::close_proposal(&state.db, &id, &decided.artifact_id, "rejected", None, None).await?;
+    Ok(Json(ArtifactRow { id: decided.artifact_id, title, kind: "page".into(), payload }))
+}
+
 /// Every row of one answer of a page, for a file or a printed report. Nothing leaves the PC.
 async fn whole_source(
     State(state): State<SharedState>,
@@ -395,7 +437,7 @@ async fn chat(
     let user = assistant::append_message(&state.db, &conversation_id, "user", &message).await?;
     let history = assistant::history_for_model(&state.db, &conversation_id, level).await?;
     let vault = Vault::load(&state.db, &conversation_id).await?;
-    let tools = Toolbox::new(state.data_dir.clone(), level, vault);
+    let tools = Toolbox::new(state.data_dir.clone(), level, vault, own_api(&state));
     let assistant_msg =
         assistant::append_message(&state.db, &conversation_id, "assistant", "").await?;
 
@@ -465,8 +507,17 @@ impl Answer {
                 label,
                 state: state.name(),
             },
-            AgentEvent::Page(page) => {
-                match assistant::add_page(&self.db, &self.conversation_id, &page).await {
+            AgentEvent::Page(page, proposal) => {
+                let kept = match assistant::add_page(&self.db, &self.conversation_id, &page).await {
+                    Ok(id) => match &proposal {
+                        Some(proposal) => assistant::add_proposal(&self.db, &self.conversation_id, &self.message_id, &id, proposal)
+                            .await
+                            .map(|()| id),
+                        None => Ok(id),
+                    },
+                    Err(error) => Err(error),
+                };
+                match kept {
                     Ok(id) => ClientEvent::Page {
                         id,
                         title: page.title.clone(),

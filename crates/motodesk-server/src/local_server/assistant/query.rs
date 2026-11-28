@@ -214,10 +214,12 @@ fn param(value: &Value, kind: Kind) -> Result<Param, Refused> {
     }
 }
 
-fn like(value: &Value) -> Result<Param, Refused> {
+/// A pattern for each word searched: « Paul Essai » finds « Essai Paul ».
+fn like(value: &Value) -> Result<Vec<Param>, Refused> {
     let text = value.as_str().ok_or_else(|| refused("`contains` attend un texte."))?;
-    let escaped = text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    Ok(Param::Text(format!("%{escaped}%")))
+    let escaped = |word: &str| word.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let words: Vec<Param> = text.split_whitespace().take(6).map(|word| Param::Text(format!("%{}%", escaped(word)))).collect();
+    Ok(if words.is_empty() { vec![Param::Text("%".into())] } else { words })
 }
 
 /// The SQL of one condition on `sql` (the value) and `shown` (a record's name).
@@ -264,8 +266,10 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
                 Kind::Record(_) => shown.unwrap_or(sql),
                 _ => return Err(refused(format!("`contains` ne s'applique pas à « {} ».", filter.field))),
             };
-            params.push(like(&filter.value)?);
-            format!("{target} LIKE ? ESCAPE '\\'")
+            let words = like(&filter.value)?;
+            let all = vec![format!("{target} LIKE ? ESCAPE '\\'"); words.len()].join(" AND ");
+            params.extend(words);
+            format!("({all})")
         }
         Op::In => {
             let values = filter.value.as_array().filter(|values| !values.is_empty() && values.len() <= 500);

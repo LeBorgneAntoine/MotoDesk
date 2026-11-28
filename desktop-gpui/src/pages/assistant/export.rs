@@ -113,7 +113,8 @@ impl Writer<'_> {
                     self.blocks.push(report::Block::Note(caption.clone()));
                 }
             }
-            Block::Question { .. } => {}
+            // A change waiting for a click is not part of a report.
+            Block::Question { .. } | Block::Proposal { .. } => {}
             Block::Document { name, .. } => {
                 self.blocks.push(report::Block::Note(format!("Document {name} : à imprimer depuis l'écran Ventes.")));
             }

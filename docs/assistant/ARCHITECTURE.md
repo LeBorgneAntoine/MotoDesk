@@ -21,7 +21,8 @@ Composer (interface)
     → POST /api/assistant/chat
         → boucle d'outils (8 tours au plus) ⇄ OpenRouter (SSE)
              ├─ query      catalogue fermé, valeurs liées, connexion en lecture seule
-             └─ show_page  blocs vérifiés, chiffres calculés par l'application
+             ├─ show_page  blocs vérifiés, chiffres calculés par l'application
+             └─ propose    un changement à confirmer, rien n'est écrit
     ← start · step · page · delta · done | error
 ```
 
@@ -31,7 +32,8 @@ Composer (interface)
 | `…/assistant/agent.rs` | un échange avec le modèle, outils compris |
 | `…/assistant/catalog.rs` | les jeux de données et leurs champs |
 | `…/assistant/query.rs` | une question devient une requête, et sa réponse |
-| `…/assistant/tools.rs` | `query` et `show_page` |
+| `…/assistant/tools.rs` | `query`, `show_page`, `propose` |
+| `…/assistant/actions.rs` | les changements proposables, et leur exécution une fois confirmés |
 | `…/assistant/mask.rs` | le mode protégé |
 | `…/assistant/access.rs` | ce qui peut être envoyé, choisi pour ce poste |
 | `motodesk-client/src/assistant.rs` | les mêmes choses vues de l'interface |
@@ -122,10 +124,16 @@ sont répliquées). Keychain du système et fichier `openrouter.key` à côté d
 
 **Conversations.** SQLite local, pas un `EntityType` : elles ne se synchronisent pas.
 
-**Écritures.** L'assistant n'écrit rien aujourd'hui. À venir (phase 5) : une proposition, montrée
-sur le canevas, qu'un clic seul exécute par les mêmes routes que les écrans. Les actes fiscaux
-(valider, encaisser, avoir) restent faits sur leurs écrans ; supprimer, clôturer, les réglages, les
-comptes, le réseau et les sauvegardes ne sont pas offerts.
+**Écritures.** Le modèle n'écrit jamais. L'outil `propose` prépare un changement d'une liste
+fermée (créer ou modifier un client, un véhicule, un article, un ordre de réparation, un mouvement
+de stock, un devis non numéroté) ; le canevas montre chaque valeur avant et après, dessinée par
+l'application. Seule la route de confirmation, appelée par le clic d'une personne connectée,
+l'exécute, par les routes des écrans : mêmes règles, même réplication. Une proposition ne
+s'exécute qu'une fois, expire après un jour, et est refusée si un champ qu'elle change a bougé
+depuis ; les autres champs sont repris de la fiche telle qu'elle est au moment de confirmer
+(`assistant/actions.rs`, `assistant_proposals`). Les actes fiscaux (valider, encaisser, annuler un
+paiement, avoir) restent faits sur leurs écrans ; supprimer, clôturer, les réglages, les comptes, le
+réseau et les sauvegardes ne sont pas offerts.
 
 **Web.** Aucun accès, et aucune image du web n'est chargée d'elle-même. Un lien web d'un texte du
 modèle montre son adresse et demande avant d'ouvrir le navigateur ; tout autre lien ne mène qu'à un

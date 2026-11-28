@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use motodesk_client::assistant::page::{Block, Cell, ChartStyle, Column as DataColumn, Page, Table, Tone};
+use motodesk_client::assistant::page::{Block, Cell, ChartStyle, Change, Column as DataColumn, Decision, Made, Page, Table, Tone};
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
@@ -33,6 +33,8 @@ pub struct View {
     pub documents: HashMap<String, Option<Result<Vec<Sheet>, String>>>,
     /// The room a document has across the canvas, as the window now is.
     pub room: f32,
+    /// The proposal being decided: its buttons wait.
+    pub deciding: Option<String>,
 }
 
 /// How wide a document is shown, whichever way its sheet is turned: what fits, within what stays
@@ -59,6 +61,8 @@ pub struct Handlers {
     /// Save a table as a spreadsheet: the answer, its columns shown, the name of the file.
     pub spreadsheet: Act<(String, Vec<String>, String)>,
     pub copy: Act<String>,
+    /// Confirm (`true`) or refuse a proposal.
+    pub decide: Act<(String, bool)>,
 }
 
 /// Open a screen of the app, with a panel on it for one record.
@@ -336,6 +340,86 @@ impl Drawing<'_> {
         titled(title, col().children(entries), cx)
     }
 
+    /// What would change, every value whole, and the two buttons; then what happened.
+    #[allow(clippy::too_many_arguments)]
+    fn proposal(
+        &self,
+        id: &str,
+        title: &str,
+        changes: &[Change],
+        status: Decision,
+        error: Option<&str>,
+        record: Option<&Made>,
+        cx: &mut App,
+    ) -> AnyElement {
+        let theme = cx.ui();
+        let (c, m) = (theme.colors, theme.m);
+        let editing = changes.iter().any(|change| change.before.is_some());
+        let cell = |text: String| div().flex_1().min_w_0().child(text);
+        let named = |text: String| div().flex_none().w(px(160.)).text_color(c.text_muted).child(text);
+        let line = || row().items_start().gap(m.space_3).px(m.space_4).py(m.space_2).border_b_1().border_color(c.border_subtle).fs(m.fs_sm);
+        let head = editing.then(|| {
+            line()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(named(String::new()))
+                .child(cell("Avant".into()))
+                .child(cell("Après".into()))
+        });
+        let lines = changes.iter().map(|change| {
+            line()
+                .child(named(change.label.clone()))
+                .when(editing, |this| this.child(cell(change.before.clone().unwrap_or_default()).text_color(c.text_muted)))
+                .child(cell(change.after.clone()).font_weight(FontWeight::SEMIBOLD))
+        });
+        let table = col().bg(c.bg_surface).border_1().border_color(c.border).when_some(head, |this, head| this.child(head)).children(lines);
+        let foot: AnyElement = match status {
+            Decision::Pending => {
+                let busy = self.view.deciding.is_some();
+                let choose = |confirm: bool| {
+                    let (decide, id) = (self.handlers.decide.clone(), id.to_string());
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| decide((id.clone(), confirm), window, cx)
+                };
+                let buttons = row()
+                    .gap(m.space_2)
+                    .justify_end()
+                    .child(Button::new(SharedString::from(format!("proposal-{id}-no"))).label("Refuser").disabled(busy).on_click(choose(false)))
+                    .child(
+                        Button::new(SharedString::from(format!("proposal-{id}-yes")))
+                            .primary()
+                            .label("Confirmer")
+                            .loading(self.view.deciding.as_deref() == Some(id))
+                            .disabled(busy)
+                            .on_click(choose(true)),
+                    );
+                col()
+                    .gap(m.space_2)
+                    .child(div().fs(m.fs_xs).text_color(c.text_muted).child("Rien n'est écrit tant que vous n'avez pas confirmé."))
+                    .child(buttons)
+                    .into_any_element()
+            }
+            Decision::Applied => {
+                let target = record.and_then(|made| opens(&made.kind, &made.id).map(|target| (made.label.clone(), target)));
+                col()
+                    .gap(m.space_2)
+                    .items_start()
+                    .child(Alert::success().child("Fait."))
+                    .when_some(target, |this, (label, target)| {
+                        this.child(
+                            Button::new(SharedString::from(format!("proposal-{id}-open")))
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label(format!("Ouvrir {label}"))
+                                .on_click(move |_, _, cx| open(target.clone(), cx)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Decision::Rejected => Alert::info().child("Refusée : rien n'a été modifié.").into_any_element(),
+            Decision::Failed => Alert::danger().title("Rien n'a été modifié").child(error.unwrap_or_default().to_string()).into_any_element(),
+        };
+        col().gap(m.space_3).child(Heading::new(title.to_string()).size(HeadingSize::Sm)).child(table).child(foot).into_any_element()
+    }
+
     /// A document as it looks, to be read: printing it stays on the sales screen, where the
     /// print is traced.
     fn document(&self, sale: &str, name: &str, key: &str, cx: &mut App) -> AnyElement {
@@ -471,6 +555,9 @@ impl Drawing<'_> {
                 col().gap(m.space_2).child(Heading::new(question.clone()).size(HeadingSize::Sm)).child(row_of(buttons, m.space_2)).into_any_element()
             }
             Block::Document { sale, name } => self.document(sale, name, &key, cx),
+            Block::Proposal { id, title, changes, status, error, record } => {
+                self.proposal(id, title, changes, *status, error.as_deref(), record.as_ref(), cx)
+            }
             Block::Columns { columns } => row()
                 .gap(m.space_4)
                 .items_start()
