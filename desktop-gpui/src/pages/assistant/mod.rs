@@ -10,6 +10,8 @@ mod canvas;
 mod sent;
 mod thread;
 
+use std::rc::Rc;
+
 use chrono::Utc;
 use motodesk_client::assistant::{self, Access, Artifact, ArtifactBody, ChatEvent, ChatRequest, Conversation, ConversationSummary, DataAccess, Permission, Role, StepState};
 use motodesk_client::ApiResult;
@@ -21,11 +23,11 @@ use self::thread::{DATA_QUESTIONS, PLAIN_QUESTIONS, SUGGESTIONS, Step, Turn};
 use crate::assistant::AssistantState;
 use crate::auth::AuthStore;
 use crate::backend::ApiExt as _;
-use crate::format::humanize_error;
+use crate::format::{date_time, humanize_error};
 use crate::router::{self, Router};
 
 /// The screens a link written by the assistant may open (`#/sales`).
-const LINKABLE: [&str; 13] = [
+pub(super) const LINKABLE: [&str; 13] = [
     router::DASHBOARD,
     router::ASSISTANT,
     router::CLIENTS,
@@ -45,13 +47,6 @@ fn open_settings(cx: &mut App) {
     Router::global(cx).update(cx, |router, cx| router.go_with(router::SETTINGS, [("cat", "assistant")], cx));
 }
 
-/// A link of the assistant that is not a web page: only a screen of the app is followed.
-fn follow_link(url: &str, cx: &mut App) {
-    if let Some(screen) = url.strip_prefix("#/").and_then(|id| LINKABLE.into_iter().find(|known| *known == id)) {
-        Router::global(cx).update(cx, |router, cx| router.go(screen, cx));
-    }
-}
-
 pub struct AssistantPage {
     /// Whether this PC has a key; `None` until the service has said.
     configured: Option<bool>,
@@ -65,6 +60,12 @@ pub struct AssistantPage {
     stop_asked: bool,
     /// The canvas takes the whole width, the conversation folded away.
     wide: bool,
+    /// How the page on the canvas is looked at.
+    view: canvas::View,
+    /// What the tables of the page are searched for.
+    search: TextModel,
+    /// A page's figures are being read again.
+    refreshing: bool,
     /// The conversations the service keeps, the latest first. Empty without a key.
     recorded: Vec<ConversationSummary>,
     active: Option<Conversation>,
@@ -85,12 +86,19 @@ impl AssistantPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = TextModel::builder().placeholder("Demander à l'assistant…").composer(6).build(window, cx);
         let query = TextModel::builder().placeholder("Rechercher…").build(window, cx);
+        let search = TextModel::builder().placeholder("Filtrer les tableaux…").build(window, cx);
         let subscriptions = vec![
             draft.on_event(window, cx, |this: &mut Self, event, window, cx| match event {
                 TextEvent::Submitted { with_modifier: false } => this.send_draft(window, cx),
                 // The send button follows what is typed.
                 TextEvent::Changed => cx.notify(),
                 _ => {}
+            }),
+            search.on_event(window, cx, |this: &mut Self, event, _, cx| {
+                if event == TextEvent::Changed {
+                    this.view.query = this.search.text(cx);
+                    cx.notify();
+                }
             }),
             query.on_event(window, cx, |_, event, _, cx| {
                 if event == TextEvent::Changed {
@@ -106,6 +114,9 @@ impl AssistantPage {
             steps: Vec::new(),
             stop_asked: false,
             wide: false,
+            view: canvas::View::default(),
+            search,
+            refreshing: false,
             recorded: Vec::new(),
             active: None,
             turn: None,
@@ -266,6 +277,7 @@ impl AssistantPage {
                 }
                 // One that cannot be read (deleted from another window) leaves the screen empty.
                 this.active = answer.ok();
+                this.read_pictures(cx);
                 this.log.scroll_to_bottom();
                 cx.notify();
             },
@@ -393,7 +405,8 @@ impl AssistantPage {
             ChatEvent::Done { .. } => thread::list_first(&mut self.recorded, conversation),
             ChatEvent::Error { message } => self.stream_error = Some(message.clone()),
             ChatEvent::Step { id, label, state } => thread::keep_step(&mut self.steps, id, label, *state),
-            ChatEvent::Delta { .. } | ChatEvent::Page { .. } => {}
+            ChatEvent::Page { .. } => self.read_pictures(cx),
+            ChatEvent::Delta { .. } => {}
         }
         self.log.scroll_to_bottom();
         cx.notify();
@@ -417,10 +430,82 @@ impl AssistantPage {
 
     // ---- the canvas ----------------------------------------------------------------------------
 
+    /// What clicks on a page do.
+    fn handlers(cx: &mut Context<Self>) -> canvas::Handlers {
+        let (sorting, answering) = (cx.entity(), cx.entity());
+        canvas::Handlers {
+            sort: Rc::new(move |(table, column): (String, usize), _, cx| {
+                sorting.update(cx, |this, cx| {
+                    // The first click sorts upwards, the next turns it round, the third puts
+                    // the answer's own order back.
+                    match this.view.sorted.get(&table) {
+                        Some(&(at, false)) if at == column => this.view.sorted.insert(table, (column, true)),
+                        Some(&(at, true)) if at == column => this.view.sorted.remove(&table),
+                        _ => this.view.sorted.insert(table, (column, false)),
+                    };
+                    cx.notify();
+                })
+            }),
+            answer: Rc::new(move |said: String, _, cx| {
+                answering.update(cx, |this, cx| {
+                    if this.live() && this.ready() && !this.streaming() {
+                        this.send_live(said, cx);
+                    }
+                })
+            }),
+        }
+    }
+
+    /// Read the pictures of the page shown that are not read yet.
+    fn read_pictures(&mut self, cx: &mut Context<Self>) {
+        let Some(Artifact { body: ArtifactBody::Page(page), .. }) = self.active.as_ref().and_then(Conversation::active_artifact) else { return };
+        let mut wanted = Vec::new();
+        canvas::pictures(&page.blocks, &mut wanted);
+        wanted.retain(|key| !self.view.pictures.contains_key(key));
+        for key in wanted {
+            // Marked as under way: asked once.
+            self.view.pictures.insert(key.clone(), None);
+            let asked = key.clone();
+            cx.api(
+                move |client| async move { assistant::picture(&client, &asked).await },
+                move |this, answer, cx| {
+                    this.view.pictures.insert(key, answer.ok().flatten().and_then(picture_from_bytes));
+                    cx.notify();
+                },
+            );
+        }
+    }
+
+    /// Read the page's figures again. No model is asked.
+    fn refresh(&mut self, artifact_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        cx.notify();
+        cx.api_in(
+            window,
+            move |client| async move { assistant::refresh_page(&client, &artifact_id).await },
+            |this, answer, window, cx| {
+                this.refreshing = false;
+                match answer {
+                    Ok(fresh) => {
+                        if let Some(kept) = this.active.as_mut().and_then(|open| open.artifacts.iter_mut().find(|a| a.id == fresh.id)) {
+                            *kept = fresh;
+                        }
+                    }
+                    Err(error) => toast::error(humanize_error(&error, "La page n'a pas pu être actualisée."), window, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
     fn show_artifact(&mut self, id: String, cx: &mut Context<Self>) {
         if let Some(conversation) = self.active.as_mut() {
             conversation.active_artifact_id = Some(id);
         }
+        self.read_pictures(cx);
         self.keep_demo(cx);
         cx.notify();
     }
@@ -708,7 +793,7 @@ impl AssistantPage {
                 self.steps.is_empty().then(|| body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(Spinner::new()))
             } else {
                 Some(body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(
-                    Prose::new(ElementId::Name(format!("assistant-message-{}", message.id).into()), message.content.clone()).compact().on_link(|url, _, cx| follow_link(url, cx)),
+                    Prose::new(ElementId::Name(format!("assistant-message-{}", message.id).into()), message.content.clone()).compact().ask_before_web().on_link(canvas::follow),
                 ))
             };
             let sent = (!mine && message.has_sent && self.live()).then(|| {
@@ -751,6 +836,7 @@ impl AssistantPage {
 
     /// What the assistant laid out: a page, a document, a request for permission.
     fn canvas(&self, cx: &mut Context<Self>) -> Div {
+        let handlers = Self::handlers(cx);
         let theme = cx.ui().clone();
         let (c, m) = (theme.colors, theme.m);
         let artifact = self.active.as_ref().and_then(Conversation::active_artifact);
@@ -764,6 +850,23 @@ impl AssistantPage {
             .border_b_1()
             .border_color(c.border)
             .child(div().flex_1().min_w_0().one_line().child(Heading::new(artifact.map_or("Canevas".to_string(), |shown| shown.title.clone())).size(HeadingSize::Sm).tone(Tone::Muted)))
+            .when_some(artifact.and_then(|shown| match &shown.body {
+                ArtifactBody::Page(page) => Some((shown.id.clone(), canvas::searchable(page), !page.sources.is_empty(), page.refreshed_at.clone())),
+                _ => None,
+            }), |head, (id, searchable, has_data, refreshed)| {
+                head.when_some(refreshed, |head, at| {
+                    head.child(div().flex_none().fs(m.fs_xs).text_color(c.text_muted).child(format!("Relu le {}", date_time(&at))))
+                })
+                .when(searchable, |head| head.child(div().w(px(200.)).child(Input::new(&self.search).icon(IconName::Search).clearable())))
+                .when(has_data, |head| {
+                    head.child(
+                        IconButton::new("assistant-refresh", IconName::RefreshCw)
+                            .title("Actualiser les chiffres (sans interroger le modèle)")
+                            .disabled(self.refreshing)
+                            .on_click(cx.listener(move |this, _, window, cx| this.refresh(id.clone(), window, cx))),
+                    )
+                })
+            })
             .child(
                 IconButton::new("assistant-wide", if self.wide { IconName::Minimize2 } else { IconName::Maximize2 })
                     .title(if self.wide { "Revoir la conversation" } else { "Canevas en pleine largeur" })
@@ -784,9 +887,9 @@ impl AssistantPage {
                 .title("Canevas vide")
                 .body("L'assistant affichera ici ses pages : indicateurs, tableaux et documents.")
                 .into_any_element(),
-            Some((id, ArtifactBody::Page(shown))) => page(canvas::page(&id, shown, follow_link, cx)),
+            Some((id, ArtifactBody::Page(shown))) => page(canvas::page(&id, shown, &self.view, &handlers, cx)),
             Some((id, ArtifactBody::Markdown(text))) => page(
-                Prose::new(ElementId::Name(format!("assistant-canvas-{id}").into()), text.clone()).on_link(|url, _, cx| follow_link(url, cx)).into_any_element(),
+                Prose::new(ElementId::Name(format!("assistant-canvas-{id}").into()), text.clone()).ask_before_web().on_link(canvas::follow).into_any_element(),
             ),
             Some((_, ArtifactBody::Table { columns, rows })) => {
                 let cells = rows.clone();

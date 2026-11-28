@@ -67,8 +67,14 @@ Chaque réponse garde exactement ce qui a été envoyé et son coût : « Ce qui
 
 ## Les données
 
-Jeux ouverts : `clients`, `payments`, `sales`. Un champ qui n'est pas au catalogue n'existe pas
-pour le modèle. On n'ajoute pas de SQL libre, et la console SQL de l'écran Données n'est pas
+Jeux ouverts : `clients`, `payments`, `sales`, `sale_lines`, `vehicles`, `products`,
+`stock_movements`, `workshop_orders`, `suppliers`, `shared_files`. Un champ qui n'est pas au
+catalogue n'existe pas pour le modèle. Comptes, mots de passe, journal fiscal et réglages n'y sont
+pas. Les fichiers partagés réservés aux administrateurs (leur dossier ou un dossier au-dessus) n'y
+sont pour personne.
+
+En mode protégé, outre les noms et coordonnées : immatriculations, numéros de série, mécaniciens,
+intitulés d'ordre et libellés libres, fournisseurs, noms de fichiers et de dossiers. On n'ajoute pas de SQL libre, et la console SQL de l'écran Données n'est pas
 réutilisée.
 
 « Payé » veut dire encaissé : les paiements moins leurs annulations, datés comme les écrans de
@@ -81,13 +87,21 @@ question exécutée, pas par le modèle.
 
 | Bloc | Rendu |
 | --- | --- |
-| `heading` | titre |
-| `text` | markdown (`Prose`) |
+| `heading`, `divider` | titre, filet |
+| `text`, `callout` | markdown (`Prose`), encadré |
 | `kpis` | rangée de `KpiTile`, valeurs calculées depuis une réponse |
-| `table` | `DataTable`, description, nombre de lignes et sommes |
+| `table` | `DataTable` : tri par colonne, filtre, sommes ; un clic sur une ligne ouvre la fiche |
+| `chart` | `Chart` du kit : barres, courbe ou anneau, une série |
+| `card` | une ligne champ par champ (`InfoList`), avec « Ouvrir » |
+| `timeline` | des entrées datées |
+| `links` | écrans de l'application, ou adresses web montrées avec leur site |
+| `image` | le logo, ou un fichier du dossier partagé |
+| `question` | des réponses cliquables, envoyées comme message |
+| `columns` | deux ou trois colonnes de blocs |
 
-Une page est gardée avec ses questions (`assistant_artifacts`, `kind = 'page'`), de quoi les reposer
-plus tard sans modèle.
+Une page est gardée avec ses questions (`assistant_artifacts`, `kind = 'page'`). « Actualiser » les
+repose à la base et recalcule les indicateurs, sans interroger aucun modèle ; les textes de la page
+restent tels qu'ils ont été écrits.
 
 ## Règles dures
 
@@ -101,5 +115,6 @@ sur le canevas, qu'un clic seul exécute par les mêmes routes que les écrans. 
 (valider, encaisser, avoir) restent faits sur leurs écrans ; supprimer, clôturer, les réglages, les
 comptes, le réseau et les sauvegardes ne sont pas offerts.
 
-**Web.** Aucun accès, et aucune image du web n'est chargée d'elle-même. Un lien web s'ouvre au
-clic dans le navigateur ; tout autre lien ne mène qu'à un écran de l'application.
+**Web.** Aucun accès, et aucune image du web n'est chargée d'elle-même. Un lien web d'un texte du
+modèle montre son adresse et demande avant d'ouvrir le navigateur ; tout autre lien ne mène qu'à un
+écran de l'application.

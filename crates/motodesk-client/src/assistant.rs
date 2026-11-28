@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::device_store::DeviceFile;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::session::Client;
 use crate::settings::encode;
 
@@ -104,6 +104,37 @@ pub struct Sent {
 
 pub async fn sent(client: &Client, message_id: &str) -> ApiResult<Sent> {
     client.get(format!("/api/assistant/messages/{}/sent", encode(message_id))).await
+}
+
+/// Read a page's figures again from the shop's data. No model is asked.
+pub async fn refresh_page(client: &Client, artifact_id: &str) -> ApiResult<Artifact> {
+    let dto: ArtifactDto = client
+        .post(format!("/api/assistant/artifacts/{}/refresh", encode(artifact_id)), &serde_json::json!({}))
+        .await?;
+    artifact_from(dto).ok_or_else(|| ApiError::new(502, "invalid_response", "La page relue ne peut pas être affichée."))
+}
+
+/// The largest picture the canvas reads.
+const PICTURE_MAX: usize = 15 * 1024 * 1024;
+
+/// The bytes of a picture of a page: a file of the shared folder, or without one the shop's
+/// logo. `None` when there is none, or it is too large to show.
+pub async fn picture(client: &Client, file_id: &str) -> ApiResult<Option<Vec<u8>>> {
+    if file_id.is_empty() {
+        return crate::company::logo(client).await;
+    }
+    let mut bytes = Vec::new();
+    let path = format!("/api/shared/files/{}/content", encode(file_id));
+    client
+        .download(&path, |piece| {
+            if bytes.len() + piece.len() > PICTURE_MAX {
+                return Err(std::io::Error::other("image trop grande"));
+            }
+            bytes.extend_from_slice(piece);
+            Ok(())
+        })
+        .await?;
+    Ok(Some(bytes))
 }
 
 /// Stop the answer being written in a conversation.

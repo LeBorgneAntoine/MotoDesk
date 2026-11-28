@@ -174,9 +174,9 @@ pub const SUGGESTIONS: [Suggestion; 4] = [
 /// (label, question) offered with a key, once the model may read the data.
 pub const DATA_QUESTIONS: [(&str, &str); 4] = [
     ("Meilleurs payeurs", "Quels clients ont payé plus de 300 € ce mois-ci ?"),
-    ("Encaissements", "Combien avons-nous encaissé ce mois-ci, par moyen de paiement ?"),
-    ("Factures du mois", "Liste les factures validées de ce mois-ci avec leur montant et ce qui est réglé."),
-    ("Nouveaux clients", "Quels clients ont été créés ce mois-ci ?"),
+    ("Encaissements", "Montre les encaissements du mois par moyen de paiement, avec un graphique."),
+    ("Stock bas", "Quels articles sont en stock bas ?"),
+    ("Atelier", "Quels ordres de réparation sont en cours, et pour qui ?"),
 ];
 
 /// The same, while the model reads none of the data.

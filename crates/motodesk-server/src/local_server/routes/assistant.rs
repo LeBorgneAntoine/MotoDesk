@@ -18,8 +18,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::local_server::assistant::access::{self, Access, DataAccess};
 use crate::local_server::assistant::agent::{self, AgentEvent, Run};
 use crate::local_server::assistant::mask::Vault;
-use crate::local_server::assistant::tools::{Page, Toolbox};
-use crate::local_server::assistant::{self, Conversation, ConversationSummary, Finished, Sent};
+use crate::local_server::assistant::tools::{self, Page, Toolbox};
+use crate::local_server::assistant::{self, ArtifactRow, Conversation, ConversationSummary, Finished, Sent};
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::local_accounts;
@@ -38,6 +38,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/assistant/access", get(get_access).put(put_access))
         .route("/api/assistant/messages/:id/sent", get(get_sent))
         .route("/api/assistant/conversations/:id/stop", post(stop_answer))
+        .route("/api/assistant/artifacts/:id/refresh", post(refresh_page))
         .route("/api/assistant/conversations", get(list_conversations))
         .route(
             "/api/assistant/conversations/:id",
@@ -243,6 +244,23 @@ async fn get_sent(
         .await?
         .ok_or(LocalError::Unauthorized)?;
     Ok(Json(assistant::sent_for_message(&state.db, &id).await?))
+}
+
+/// Read a page's figures again from the shop's data. No model is asked anything, so nothing
+/// leaves the PC; someone must be signed in, as on the screens that show the data.
+async fn refresh_page(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> LocalResult<Json<ArtifactRow>> {
+    local_accounts::session_user(&state.db)
+        .await?
+        .ok_or(LocalError::Unauthorized)?;
+    let (title, mut page) = assistant::page(&state.db, &id).await?;
+    tools::refresh(&state.data_dir, &mut page)
+        .await
+        .map_err(|refused| LocalError::BadRequest(refused.0))?;
+    let payload = assistant::keep_page(&state.db, &id, &page).await?;
+    Ok(Json(ArtifactRow { id, title, kind: "page".into(), payload }))
 }
 
 /// What the model may read now: nothing while nobody is signed in.

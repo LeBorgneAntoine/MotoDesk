@@ -896,3 +896,71 @@ async fn a_stopped_answer_keeps_what_was_written() {
     assert!(!answer.contains("mot79"));
     desk.close();
 }
+
+#[tokio::test]
+async fn a_page_with_every_block_is_laid_and_its_figures_read_again_without_a_model() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+
+    model.will_answer(calling("query", payers()));
+    model.will_answer(calling(
+        "show_page",
+        json!({ "title": "Tout", "blocks": [
+            { "type": "callout", "tone": "warning", "text": "Voir [client 1]." },
+            { "type": "divider" },
+            { "type": "chart", "style": "donut", "source": "q1", "label": "client", "value": "total" },
+            { "type": "card", "source": "q1", "row": 1, "title": "[client 2]" },
+            { "type": "links", "items": [{ "label": "Les ventes", "target": "#/sales" }, { "label": "OpenRouter", "target": "https://openrouter.ai" }] },
+            { "type": "image", "logo": true },
+            { "type": "question", "question": "Et ensuite ?", "choices": ["Le détail", "Rien"] },
+            { "type": "columns", "columns": [
+                [{ "type": "kpis", "items": [{ "label": "Encaissé", "source": "q1", "stat": "total", "column": "total" }] }],
+                [{ "type": "table", "source": "q1" }],
+            ] },
+        ] }),
+    ));
+    // Refused: a link to anywhere, a chart of names.
+    model.will_answer(calling("show_page", json!({ "title": "X", "blocks": [{ "type": "links", "items": [{ "label": "a", "target": "file:///C:/x" }] }] })));
+    model.will_answer(calling("show_page", json!({ "title": "X", "blocks": [{ "type": "chart", "style": "bar", "source": "q1", "label": "total", "value": "client" }] })));
+    model.will_answer(saying(&["Voilà."]));
+    let events = desk.chat(None, "Montre tout").await;
+    let steps: Vec<&str> = events.iter().filter(|e| e["type"] == "step" && e["state"] != "running").map(|e| e["state"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["done", "done", "failed", "failed"]);
+
+    let shown = events.iter().find(|e| e["type"] == "page").expect("a page");
+    let blocks = &shown["page"]["blocks"];
+    assert_eq!(blocks[0]["text"], "Voir Dupont Jean.");
+    assert_eq!(blocks[3]["title"], "Martin Léa");
+    assert_eq!(blocks[7]["columns"][0][0]["items"][0]["value"], 169_000);
+    model.calls().iter().for_each(|call| holds_no_one(&call.body));
+
+    // Another payment, then « Actualiser ».
+    sqlx::query(
+        "INSERT INTO payments (id, client_id, paid_at, amount_cents, method, created_at, updated_at)
+         VALUES ('p3', 'c-martin', '2026-10-09T10:00:00+00:00', 6000, 'cash', '2026-10-09', '2026-10-09')",
+    )
+    .execute(&desk.state.db)
+    .await
+    .unwrap();
+    let asked = model.calls().len();
+    let id = shown["id"].as_str().unwrap();
+    let refreshed: Value = desk
+        .call(reqwest::Method::POST, &format!("/api/assistant/artifacts/{id}/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed["payload"]["blocks"][7]["columns"][0][0]["items"][0]["value"], 175_000);
+    assert!(refreshed["payload"]["refreshed_at"].is_string());
+    assert_eq!(model.calls().len(), asked, "no model is asked");
+    let conversation = events[0]["conversation_id"].as_str().unwrap();
+    assert_eq!(desk.conversation(conversation).await["artifacts"][0]["payload"], refreshed["payload"]);
+
+    let missing = desk.call(reqwest::Method::POST, "/api/assistant/artifacts/nothing/refresh").send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    desk.close();
+}

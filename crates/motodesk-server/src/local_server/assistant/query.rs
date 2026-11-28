@@ -14,10 +14,11 @@ use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
 use sqlx::{ConnectOptions as _, Connection as _, Row as _, SqliteConnection};
 
-use super::catalog::{self, Dataset, Field, Kind, Personal};
+use super::catalog::{self, Dataset, Entity, Field, Kind, Personal};
 
 pub const DEFAULT_LIMIT: u32 = 200;
 pub const MAX_LIMIT: u32 = 1000;
+const MAX_COLUMNS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -102,21 +103,23 @@ pub struct Sort {
 pub struct Column {
     pub name: String,
     pub label: String,
-    /// `text`, `money` (cents), `integer`, `date`, `flag`, `client`, `choice`.
+    /// `text`, `money` (cents), `integer`, `number`, `year`, `quantity` (thousandths), `date`,
+    /// `flag`, `choice`, or what a record points at: `client`, `vehicle`, `product`, `sale`,
+    /// `order`, `supplier`, `file`.
     pub kind: String,
     #[serde(skip)]
     pub personal: Option<Personal>,
 }
 
 /// One value of an answer. Serialized as `null`, a string, a number, or `{id, label}` for a
-/// client.
+/// record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Cell {
     Empty,
     Number(i64),
     Text(String),
-    Client { id: String, label: String },
+    Record { id: String, label: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +148,7 @@ enum Param {
     Number(i64),
 }
 
-/// A column being selected: the SQL of its value and, for a client, of its name.
+/// A column being selected: the SQL of its value and, for a record, of its name.
 struct Selected {
     column: Column,
     value: String,
@@ -157,7 +160,7 @@ struct Selected {
 
 #[derive(Debug)]
 struct Statement {
-    /// The rows, each column under `c<i>` (and `n<i>` for a client's name).
+    /// The rows, each column under `c<i>` (and `n<i>` for a record's name).
     inner: String,
     params: Vec<Param>,
     order: String,
@@ -166,7 +169,12 @@ struct Statement {
 
 fn number(value: &Value, kind: Kind) -> Result<i64, Refused> {
     let amount = value.as_f64().ok_or_else(|| refused(format!("Valeur numérique attendue, reçu {value}.")))?;
-    let scaled = if kind == Kind::Money { amount * 100.0 } else { amount };
+    // The model gives euros and units; the database holds cents and thousandths.
+    let scaled = match kind {
+        Kind::Money | Kind::Price => amount * 100.0,
+        Kind::Quantity => amount * 1000.0,
+        _ => amount,
+    };
     if !scaled.is_finite() || scaled.abs() > 1e15 {
         return Err(refused("Nombre hors limites."));
     }
@@ -182,7 +190,7 @@ fn date(value: &Value) -> Result<String, Refused> {
 
 fn param(value: &Value, kind: Kind) -> Result<Param, Refused> {
     match kind {
-        Kind::Money | Kind::Integer => number(value, kind).map(Param::Number),
+        Kind::Money | Kind::Price | Kind::Integer | Kind::Number | Kind::Year | Kind::Quantity => number(value, kind).map(Param::Number),
         Kind::Flag => match value.as_bool() {
             Some(flag) => Ok(Param::Number(flag.into())),
             None => Err(refused("Valeur true ou false attendue.")),
@@ -197,7 +205,7 @@ fn param(value: &Value, kind: Kind) -> Result<Param, Refused> {
                 Err(refused(format!("Valeur inconnue {value} ; valeurs possibles : {}.", known.join(", "))))
             }
         }
-        Kind::Text | Kind::Client => value
+        Kind::Text | Kind::Record(_) => value
             .as_str()
             .map(|text| Param::Text(text.to_string()))
             .ok_or_else(|| refused(format!("Texte attendu, reçu {value}."))),
@@ -210,9 +218,9 @@ fn like(value: &Value) -> Result<Param, Refused> {
     Ok(Param::Text(format!("%{escaped}%")))
 }
 
-/// The SQL of one condition on `sql` (the value) and `shown` (a client's name).
+/// The SQL of one condition on `sql` (the value) and `shown` (a record's name).
 fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params: &mut Vec<Param>) -> Result<String, Refused> {
-    let ordered = matches!(kind, Kind::Money | Kind::Integer | Kind::Date);
+    let ordered = kind.is_ordered();
     let compare = |symbol: &str, params: &mut Vec<Param>| -> Result<String, Refused> {
         if !ordered {
             return Err(refused(format!("« {} » ne se compare pas avec cet opérateur.", filter.field)));
@@ -222,9 +230,17 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
     };
     Ok(match filter.op {
         Op::Eq | Op::Ne => {
-            let symbol = if filter.op == Op::Eq { "IS" } else { "IS NOT" };
-            params.push(param(&filter.value, kind)?);
-            format!("{sql} {symbol} ?")
+            let wanted = param(&filter.value, kind)?;
+            // A record is named by its identifier or by what it is shown by.
+            if let (Kind::Record(_), Some(shown)) = (kind, shown) {
+                params.push(wanted.clone());
+                params.push(wanted);
+                let both = format!("({sql} IS ? OR {shown} IS ?)");
+                if filter.op == Op::Eq { both } else { format!("NOT {both}") }
+            } else {
+                params.push(wanted);
+                format!("{sql} {} ?", if filter.op == Op::Eq { "IS" } else { "IS NOT" })
+            }
         }
         Op::Gt => compare(">", params)?,
         Op::Ge => compare(">=", params)?,
@@ -243,7 +259,7 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
         Op::Contains => {
             let target = match kind {
                 Kind::Text => sql,
-                Kind::Client => shown.unwrap_or(sql),
+                Kind::Record(_) => shown.unwrap_or(sql),
                 _ => return Err(refused(format!("`contains` ne s'applique pas à « {} ».", filter.field))),
             };
             params.push(like(&filter.value)?);
@@ -252,10 +268,16 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
         Op::In => {
             let values = filter.value.as_array().filter(|values| !values.is_empty() && values.len() <= 500);
             let values = values.ok_or_else(|| refused("`in` attend une liste de 1 à 500 valeurs."))?;
-            for value in values {
-                params.push(param(value, kind)?);
+            let marks = vec!["?"; values.len()].join(", ");
+            let wanted = values.iter().map(|value| param(value, kind)).collect::<Result<Vec<_>, _>>()?;
+            if let (Kind::Record(_), Some(shown)) = (kind, shown) {
+                params.extend(wanted.iter().cloned());
+                params.extend(wanted);
+                format!("({sql} IN ({marks}) OR {shown} IN ({marks}))")
+            } else {
+                params.extend(wanted);
+                format!("{sql} IN ({marks})")
             }
-            format!("{sql} IN ({})", vec!["?"; values.len()].join(", "))
         }
         Op::Empty => format!("COALESCE({sql}, '') = ''"),
         Op::NotEmpty => format!("COALESCE({sql}, '') <> ''"),
@@ -321,7 +343,7 @@ fn total(dataset: &Dataset, total: &Total) -> Result<Selected, Refused> {
         (Function::Count, Some(field)) => (format!("COUNT(DISTINCT {})", field.sql), Kind::Integer, format!("Nombre ({})", field.label)),
         (_, None) => return Err(refused("Ce total a besoin d'un champ (`field`).")),
         (function, Some(field)) => {
-            let ordered = matches!(field.kind, Kind::Money | Kind::Integer | Kind::Date);
+            let ordered = field.kind.is_ordered();
             let (sql, word) = match function {
                 Function::Sum if field.kind.adds_up() => (format!("COALESCE(SUM({}), 0)", field.sql), "Total"),
                 Function::Average if field.kind.adds_up() => (format!("CAST(ROUND(AVG({})) AS INTEGER)", field.sql), "Moyenne"),
@@ -370,8 +392,8 @@ fn build(spec: &QuerySpec) -> Result<(Statement, Vec<Selected>, &'static Dataset
     if names.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(refused("Deux colonnes portent le même nom."));
     }
-    if selected.is_empty() || selected.len() > 12 {
-        return Err(refused("Demandez entre 1 et 12 colonnes."));
+    if selected.is_empty() || selected.len() > MAX_COLUMNS {
+        return Err(refused(format!("Demandez entre 1 et {MAX_COLUMNS} colonnes.")));
     }
 
     let mut params = Vec::new();
@@ -449,12 +471,14 @@ async fn fetch(connection: &mut SqliteConnection, sql: &str, params: &[Param]) -
 fn cell(row: &SqliteRow, i: usize, column: &Selected) -> Result<Cell, sqlx::Error> {
     let name = format!("c{i}");
     Ok(match column.kind {
-        Kind::Money | Kind::Integer | Kind::Flag => row.try_get::<Option<i64>, _>(name.as_str())?.map_or(Cell::Empty, Cell::Number),
-        Kind::Client => {
+        Kind::Money | Kind::Price | Kind::Integer | Kind::Number | Kind::Year | Kind::Quantity | Kind::Flag => {
+            row.try_get::<Option<i64>, _>(name.as_str())?.map_or(Cell::Empty, Cell::Number)
+        }
+        Kind::Record(_) => {
             let id: Option<String> = row.try_get(name.as_str())?;
             let label: Option<String> = row.try_get(format!("n{i}").as_str())?;
             match id {
-                Some(id) => Cell::Client { id, label: label.unwrap_or_default() },
+                Some(id) => Cell::Record { id, label: label.unwrap_or_default() },
                 None => Cell::Empty,
             }
         }
@@ -555,7 +579,7 @@ pub fn euros(cents: i64) -> String {
 
 fn written(value: &Value, kind: Kind) -> String {
     match (kind, value) {
-        (Kind::Money, value) => number(value, kind).map(euros).unwrap_or_else(|_| value.to_string()),
+        (Kind::Money | Kind::Price, value) => number(value, kind).map(euros).unwrap_or_else(|_| value.to_string()),
         (Kind::Date, Value::String(text)) => NaiveDate::parse_from_str(text, "%Y-%m-%d")
             .map(|day| day.format("%d/%m/%Y").to_string())
             .unwrap_or_else(|_| text.clone()),
@@ -570,14 +594,16 @@ fn written(value: &Value, kind: Kind) -> String {
 }
 
 fn phrase(label: &str, kind: Kind, filter: &Filter) -> String {
-    // A client is chosen by an identifier, which means nothing to a reader.
-    if kind == Kind::Client && filter.op != Op::Contains {
-        let chosen = filter.value.as_array().map_or(1, Vec::len);
-        let chosen = if chosen == 1 { "un client choisi".to_string() } else { format!("{chosen} clients choisis") };
-        match filter.op {
-            Op::Eq | Op::In => return format!("{label} : {chosen}"),
-            Op::Ne => return format!("{label} : sauf {chosen}"),
-            _ => {}
+    // A record chosen by its identifier: that means nothing to a reader.
+    if matches!(kind, Kind::Record(_)) && matches!(filter.op, Op::Eq | Op::In | Op::Ne) {
+        let values: Vec<&Value> = filter.value.as_array().map_or_else(|| vec![&filter.value], |all| all.iter().collect());
+        let is_id = |value: &&Value| value.as_str().is_some_and(|text| text.len() >= 32 && text.matches('-').count() == 4);
+        if kind == Kind::Record(Entity::Client) || values.iter().any(is_id) {
+            let chosen = if values.len() == 1 { "un choix précis".to_string() } else { format!("{} choisis", values.len()) };
+            return match filter.op {
+                Op::Ne => format!("{label} : sauf {chosen}"),
+                _ => format!("{label} : {chosen}"),
+            };
         }
     }
     let value = || written(&filter.value, kind);

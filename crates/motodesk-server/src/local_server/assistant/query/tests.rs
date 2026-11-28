@@ -56,7 +56,7 @@ fn spec(value: serde_json::Value) -> QuerySpec {
 }
 
 fn who(id: &str, label: &str) -> Cell {
-    Cell::Client { id: id.into(), label: label.into() }
+    Cell::Record { id: id.into(), label: label.into() }
 }
 
 fn over_300_in_october() -> QuerySpec {
@@ -185,8 +185,60 @@ async fn a_client_s_phone_sits_beside_what_they_paid() {
     wanted.filters.push(Filter { field: "client".into(), op: Op::In, value: json!(["c-dupont", "c-martin"]) });
     let table = run(&state.data_dir, &wanted).await.unwrap();
     assert_eq!(table.rows, [[who("c-dupont", "Dupont Jean"), Cell::Text("06 c-dupont".into()), Cell::Number(35_000), Cell::Number(2)]]);
-    assert!(table.description.contains("Client : 2 clients choisis"), "{}", table.description);
+    assert!(table.description.contains("Client : 2 choisis"), "{}", table.description);
     assert!(!table.description.contains("c-dupont"), "{}", table.description);
+}
+
+#[tokio::test]
+async fn stock_is_given_in_units_and_a_record_is_found_by_its_name() {
+    let state = shop().await;
+    run_sql(
+        &state,
+        "INSERT INTO products (id, name, sku, unit, selling_price_ttc_cents, purchase_price_ht_cents, stock_milli, low_stock_threshold, created_at, updated_at)
+         VALUES ('pr1', 'Huile 10W40', 'MOT-1', 'liter', 1499, 800, 1500, 2, '2026-01-01', '2026-01-01')",
+    )
+    .await;
+    let table = run(
+        &state.data_dir,
+        &spec(json!({
+            "dataset": "products",
+            "where": [{ "field": "product", "op": "eq", "value": "Huile 10W40" }, { "field": "stock", "op": "lt", "value": 2 }],
+            "columns": ["product", "stock", "low_stock", "stock_value"],
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(table.rows, [[who("pr1", "Huile 10W40"), Cell::Number(1500), Cell::Number(1), Cell::Number(1200)]]);
+    assert_eq!(table.columns[0].kind, "product");
+    assert_eq!(table.totals, [None, Some(1500), None, Some(1200)]);
+    // A price of one thing does not add up.
+    let prices = run(&state.data_dir, &spec(json!({ "dataset": "products", "columns": ["product", "selling_price"] }))).await.unwrap();
+    assert_eq!((prices.columns[1].kind.as_str(), prices.totals[1]), ("money", None));
+    assert!(table.description.contains("Article : « Huile 10W40 » · Stock < "), "{}", table.description);
+}
+
+#[tokio::test]
+async fn files_kept_to_administrators_do_not_exist_for_the_assistant() {
+    let state = shop().await;
+    for sql in [
+        "INSERT INTO shared_folders (id, parent_id, name, visibility, created_at, updated_at) VALUES ('open', NULL, 'Photos', 'everyone', 'x', 'x')",
+        "INSERT INTO shared_folders (id, parent_id, name, visibility, created_at, updated_at) VALUES ('closed', NULL, 'Direction', 'admins', 'x', 'x')",
+        "INSERT INTO shared_folders (id, parent_id, name, visibility, created_at, updated_at) VALUES ('below', 'closed', 'Salaires', 'everyone', 'x', 'x')",
+    ] {
+        run_sql(&state, sql).await;
+    }
+    for (id, folder, ready) in [("f1", "open", "ready"), ("f2", "closed", "ready"), ("f3", "below", "ready"), ("f4", "open", "uploading")] {
+        run_sql(
+            &state,
+            &format!(
+                "INSERT INTO shared_files (id, folder_id, name, mime, size_bytes, chunk_count, content_id, wrapped_key, state, created_at, updated_at)
+                 VALUES ('{id}', '{folder}', '{id}.jpg', 'image/jpeg', 10, 1, '{id}', x'00', '{ready}', '2026-10-01', '2026-10-01')"
+            ),
+        )
+        .await;
+    }
+    let table = run(&state.data_dir, &spec(json!({ "dataset": "shared_files", "columns": ["file"] }))).await.unwrap();
+    assert_eq!(table.rows, [[who("f1", "f1.jpg")]]);
 }
 
 #[test]

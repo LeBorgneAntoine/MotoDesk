@@ -25,6 +25,7 @@ use gpui_kit::{
 
 use crate::components::menu::{MenuEntry, fill};
 use crate::style::{StyleExt as _, col, row};
+use crate::components::icon::{Icon, IconName};
 use crate::theme::{FONT_MONO, Themed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +104,8 @@ pub struct DataTable {
     muted: Option<RowTest>,
     on_row_click: Option<RowHandler>,
     row_menu: Option<RowMenu>,
+    sorted: Option<(usize, bool)>,
+    on_sort: Option<RowHandler>,
 }
 
 /// The width a column takes, per share, in a table that scrolls sideways.
@@ -129,6 +132,8 @@ impl DataTable {
             muted: None,
             on_row_click: None,
             row_menu: None,
+            sorted: None,
+            on_sort: None,
         }
     }
 
@@ -173,6 +178,14 @@ impl DataTable {
 
     pub fn on_row_click(mut self, handler: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_row_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Headers that are clicked to sort by their column. `sorted` says which column the rows
+    /// are sorted by now, and whether downwards; sorting them is the caller's.
+    pub fn sortable(mut self, sorted: Option<(usize, bool)>, on_sort: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
+        self.sorted = sorted;
+        self.on_sort = Some(Rc::new(on_sort));
         self
     }
 
@@ -222,9 +235,18 @@ impl RenderOnce for DataTable {
             cell.px(inner).when(i == 0, |d| d.pl(outer)).when(i == last, |d| d.pr(outer))
         };
 
+        let (sorted, on_sort) = (self.sorted, self.on_sort);
         let header = row().flex_none().w_full().bg(c.bg_surface).hairline_bottom(c.border).children(
             columns.iter().enumerate().map(|(i, column)| {
+                let arrow = sorted.filter(|(at, _)| *at == i).map(|(_, down)| if down { IconName::ArrowDown } else { IconName::ArrowUp });
                 edge(i, sized(row(), column))
+                    .id(("head", i))
+                    .gap(m.space_1)
+                    .items_center()
+                    .overflow_hidden()
+                    .when_some(on_sort.clone(), |this, handler| {
+                        this.cursor(CursorStyle::PointingHand).hover(|s| s.bg(c.bg_hover)).on_click(move |_, window, cx| handler(&i, window, cx))
+                    })
                     .py(if self.compact { px(10.) } else { px(12.) })
                     .text_size(m.fs_xs)
                     .line_height(m.fs_xs)
@@ -232,6 +254,7 @@ impl RenderOnce for DataTable {
                     .text_color(c.text_muted)
                     .whitespace_nowrap()
                     .child(SharedString::from(column.label.to_uppercase()))
+                    .when_some(arrow, |this, arrow| this.child(Icon::new(arrow).sm()))
             }),
         );
 

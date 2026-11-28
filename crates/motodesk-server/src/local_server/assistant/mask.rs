@@ -22,6 +22,11 @@ fn category(what: Personal) -> &'static str {
         Personal::Email => "e-mail",
         Personal::Address => "adresse",
         Personal::Note => "note",
+        Personal::Plate => "plaque",
+        Personal::Vin => "vin",
+        Personal::Person => "personne",
+        Personal::Supplier => "fournisseur",
+        Personal::FileName => "fichier",
     }
 }
 
@@ -30,7 +35,7 @@ struct Entry {
     /// Without its brackets: `client 3`.
     token: String,
     category: String,
-    /// A client's identifier, or the value itself.
+    /// A record's identifier, or the value itself.
     key: String,
     shown: String,
     new: bool,
@@ -134,7 +139,7 @@ impl Vault {
     }
 
     /// The question as the database must be asked: placeholders the model repeats in a filter
-    /// become the value, or for a client the identifier, they stand for.
+    /// become the value, or for a record the identifier, they stand for.
     pub fn unmask(&self, spec: &QuerySpec) -> QuerySpec {
         let mut spec = spec.clone();
         let Some(dataset) = catalog::dataset(&spec.dataset) else { return spec };
@@ -146,7 +151,7 @@ impl Vault {
             }
             let real = |value: &mut Value| -> bool {
                 let Some(entry) = value.as_str().and_then(|text| self.find(text)) else { return false };
-                *value = Value::String(if field.kind == Kind::Client { entry.key.clone() } else { entry.shown.clone() });
+                *value = Value::String(if matches!(field.kind, Kind::Record(_)) { entry.key.clone() } else { entry.shown.clone() });
                 true
             };
             match &mut filter.value {
@@ -154,7 +159,7 @@ impl Vault {
                     real(item);
                 }),
                 value => {
-                    if real(value) && field.kind == Kind::Client && filter.op == Op::Contains {
+                    if real(value) && matches!(field.kind, Kind::Record(_)) && filter.op == Op::Contains {
                         filter.op = Op::Eq;
                     }
                 }
@@ -168,9 +173,10 @@ impl Vault {
         match (cell, column.personal) {
             (Cell::Empty, _) => Value::Null,
             (Cell::Number(number), _) if column.kind == "money" => json!(*number as f64 / 100.0),
+            (Cell::Number(number), _) if column.kind == "quantity" => json!(*number as f64 / 1000.0),
             (Cell::Number(number), _) => json!(number),
-            (Cell::Client { id, label }, _) if protected => json!(self.stand_in(Personal::Name, id, label)),
-            (Cell::Client { label, .. }, _) => json!(label),
+            (Cell::Record { id, label }, Some(what)) if protected => json!(self.stand_in(what, id, label)),
+            (Cell::Record { label, .. }, _) => json!(label),
             (Cell::Text(text), Some(what)) if protected => json!(self.stand_in(what, text, text)),
             (Cell::Text(text), _) => json!(text),
         }
@@ -189,7 +195,11 @@ impl Vault {
             .zip(&table.totals)
             .filter_map(|(column, total)| {
                 let total = (*total)?;
-                let total = if column.kind == "money" { json!(total as f64 / 100.0) } else { json!(total) };
+                let total = match column.kind.as_str() {
+                    "money" => json!(total as f64 / 100.0),
+                    "quantity" => json!(total as f64 / 1000.0),
+                    _ => json!(total),
+                };
                 Some((column.name.clone(), total))
             })
             .collect();
