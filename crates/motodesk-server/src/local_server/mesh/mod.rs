@@ -15,7 +15,7 @@ mod journal_admission_tests;
 #[cfg(test)]
 mod network_tests;
 #[cfg(test)]
-mod two_pc_tests;
+pub(crate) mod two_pc_tests;
 pub mod transport;
 
 use std::collections::HashMap;

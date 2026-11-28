@@ -22,7 +22,7 @@ use crate::local_server::sync_log::{self, field_meta_for_patch};
 use crate::local_server::test_support::{insert_product, shop};
 
 /// A has an administrator; B has joined and has caught up.
-async fn two_pcs() -> (SharedState, PeerInfo, SharedState) {
+pub(crate) async fn two_pcs() -> (SharedState, PeerInfo, SharedState) {
     let a = shop().await;
     local_accounts::setup(&a, "camille", "mot de passe admin", "mot de passe admin").await.unwrap();
     let peer_a = serve(&a).await;
@@ -160,7 +160,7 @@ async fn journal_entries_never_sent_are_sent_at_startup() {
     assert_eq!(count(&b, "SELECT COUNT(*) FROM fiscal_journal").await, mine);
 }
 
-fn op(device: Uuid, seq: i64, entity_type: EntityType, id: Uuid, payload: serde_json::Value) -> ChangeLogEntry {
+pub(crate) fn op(device: Uuid, seq: i64, entity_type: EntityType, id: Uuid, payload: serde_json::Value) -> ChangeLogEntry {
     ChangeLogEntry {
         id: Uuid::new_v4(),
         device_id: device,

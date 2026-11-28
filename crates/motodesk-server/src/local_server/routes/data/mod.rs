@@ -10,6 +10,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
+use motodesk_core::entity::EntityType;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlparser::ast::{Query as SqlQuery, SetExpr, Statement};
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::state::SharedState;
+use crate::local_server::sync_log;
 
 const MAX_PREVIEW_ROWS: i64 = 100;
 const MAX_SQL_ROWS: i64 = 500;
@@ -64,7 +66,58 @@ const NO_WRITE_TABLES: &[&str] = &[
     "audit_log",
     "change_log",
     "sync_state",
+    "sync_deferred",
 ];
+
+/// Tables the other PCs of the shop hold a copy of. What changes in them travels only if
+/// it is announced (`change_log`, or the row's own `updated_at`), which a statement typed
+/// by hand does not do: the console may read them but not write them. Logging such a write
+/// would not be enough, since a PC receiving it keeps its own stock figure, never undoes a
+/// deletion or a seal, and ignores the columns that do not travel.
+const SHARED_TABLES: &[&str] = &[
+    "clients",
+    "vehicles",
+    "categories",
+    "products",
+    "sales",
+    "sale_lines",
+    "app_settings",
+    "doc_templates",
+    "users",
+    "payments",
+    "suppliers",
+    "workshop_orders",
+    "workshop_order_lines",
+    "stock_movements",
+    "network_devices",
+    "shared_folders",
+    "shared_files",
+    "shared_file_chunks",
+];
+
+/// Tables that may not be emptied because the other PCs would keep their rows: no screen
+/// announces the accounts copied from the cloud, and a PC receiving the deletion of a
+/// setting cannot find which one it is.
+const UNSHARED_DELETIONS: &[&str] = &["users", "app_settings"];
+
+/// The kind under which a deletion in this table is announced to the other PCs. `None` for
+/// a table that is this PC's own.
+fn announced_as(table: &str) -> Option<EntityType> {
+    Some(match table {
+        "clients" => EntityType::Client,
+        "vehicles" => EntityType::Vehicle,
+        "categories" => EntityType::Category,
+        "products" => EntityType::Product,
+        "doc_templates" => EntityType::DocTemplate,
+        "sales" => EntityType::Sale,
+        "sale_lines" => EntityType::SaleLine,
+        "payments" => EntityType::Payment,
+        "suppliers" => EntityType::Supplier,
+        "workshop_orders" => EntityType::WorkshopOrder,
+        "stock_movements" => EntityType::StockMovement,
+        _ => return None,
+    })
+}
 
 /// Columns whose values are never shown, in the table view or in query results.
 const MASKED_COLUMNS: &[&str] = &["tokens_json", "secret_key", "mesh_secret", "mesh_psk"];
@@ -264,7 +317,21 @@ fn table_category(name: &str) -> &'static str {
 }
 
 fn can_clear_table(name: &str) -> bool {
-    BUSINESS_TABLES.contains(&name)
+    BUSINESS_TABLES.contains(&name) && !UNSHARED_DELETIONS.contains(&name)
+}
+
+fn ensure_can_clear(name: &str) -> LocalResult<()> {
+    if UNSHARED_DELETIONS.contains(&name) {
+        return Err(LocalError::BadRequest(format!(
+            "La table « {name} » ne peut pas être vidée : la suppression ne serait pas transmise aux autres postes."
+        )));
+    }
+    if !can_clear_table(name) {
+        return Err(LocalError::BadRequest(
+            "Cette table système ne peut pas être vidée.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_table_name(name: &str) -> LocalResult<()> {
@@ -414,6 +481,14 @@ fn enforce_table_rules(sql: &str, stmt: &Statement) -> LocalResult<()> {
         if let Some(t) = NO_WRITE_TABLES.iter().find(|t| words.iter().any(|w| w == *t)) {
             return Err(LocalError::BadRequest(format!(
                 "La table « {t} » est en lecture seule : journal fiscal, compteurs et synchronisation ne se modifient pas à la main."
+            )));
+        }
+    }
+    // DDL is refused as a whole by the handlers, whatever it names.
+    if !is_read_only(stmt) && !is_ddl(stmt) {
+        if let Some(t) = SHARED_TABLES.iter().find(|t| words.iter().any(|w| w == *t)) {
+            return Err(LocalError::BadRequest(format!(
+                "La table « {t} » est partagée entre les postes : une modification faite depuis la console resterait sur ce PC seulement. Faites-la depuis l'écran correspondant de Motodesk."
             )));
         }
     }
@@ -666,11 +741,7 @@ async fn impact_clear(
     Path(name): Path<String>,
 ) -> LocalResult<Json<ImpactReport>> {
     validate_table_name(&name)?;
-    if !can_clear_table(&name) {
-        return Err(LocalError::BadRequest(
-            "Cette table système ne peut pas être vidée.".into(),
-        ));
-    }
+    ensure_can_clear(&name)?;
 
     let has_soft = table_has_column(&state, &name, "deleted_at").await?;
     let (rows_affected, sealed_kept) = count_clearable(&state, &name, has_soft).await?;
@@ -680,9 +751,12 @@ async fn impact_clear(
         "Supprimer toutes les lignes (DELETE)"
     };
 
-    let mut warnings = vec![
-        "Les modifications seront enregistrées localement et pourront être synchronisées vers le cloud.".into(),
-    ];
+    let reach = if announced_as(&name).is_some() {
+        "La suppression sera transmise aux autres postes du magasin (et au cloud si le poste y est relié)."
+    } else {
+        "Cette table est propre à ce poste : les autres postes ne sont pas modifiés."
+    };
+    let mut warnings: Vec<String> = vec![reach.into()];
     if sealed_kept > 0 {
         warnings.insert(
             0,
@@ -743,11 +817,7 @@ async fn clear_table(
     Json(body): Json<ClearBody>,
 ) -> LocalResult<Json<Value>> {
     validate_table_name(&name)?;
-    if !can_clear_table(&name) {
-        return Err(LocalError::BadRequest(
-            "Cette table système ne peut pas être vidée.".into(),
-        ));
-    }
+    ensure_can_clear(&name)?;
 
     let action_key = format!("clear:{name}");
     consume_token(&body.confirm_token, &action_key)?;
@@ -755,51 +825,29 @@ async fn clear_table(
     let now = Utc::now().to_rfc3339();
     let has_soft = table_has_column(&state, &name, "deleted_at").await?;
     let guard = sealed_clause(&name);
-    let ids: Vec<(String,)> = sqlx::query_as(&format!(
-        "SELECT id FROM \"{name}\" WHERE {}{guard}",
-        if has_soft { "deleted_at IS NULL" } else { "1=1" }
-    ))
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    let affected = if has_soft {
-        let sql = format!("UPDATE \"{name}\" SET deleted_at = $1 WHERE deleted_at IS NULL{guard}");
-        let r = sqlx::query(&sql).bind(&now).execute(&state.db).await?;
-        r.rows_affected() as i64
-    } else {
-        let sql = format!("DELETE FROM \"{name}\"");
-        let r = sqlx::query(&sql).execute(&state.db).await?;
-        r.rows_affected() as i64
-    };
+    let device_id = state.device_id().await?;
 
-    if let Ok(device_id) = state.device_id().await {
-        let entity = match name.as_str() {
-            "clients" => Some(motodesk_core::entity::EntityType::Client),
-            "vehicles" => Some(motodesk_core::entity::EntityType::Vehicle),
-            "products" => Some(motodesk_core::entity::EntityType::Product),
-            "categories" => Some(motodesk_core::entity::EntityType::Category),
-            "sales" => Some(motodesk_core::entity::EntityType::Sale),
-            "sale_lines" => Some(motodesk_core::entity::EntityType::SaleLine),
-            "doc_templates" => Some(motodesk_core::entity::EntityType::DocTemplate),
-            _ => None,
-        };
-        if let Some(et) = entity {
-            for (id,) in ids.iter().take(5000) {
-                if let Ok(uuid) = uuid::Uuid::parse_str(id) {
-                    let _ = crate::local_server::sync_log::append(
-                        &state.db,
-                        device_id,
-                        et,
-                        uuid,
-                        motodesk_core::sync::OpKind::Delete,
-                        serde_json::json!({ "id": id }),
-                        None,
-                    )
-                    .await;
-                }
+    // The rows and their announcements go together, or not at all: a deletion the other
+    // PCs are not told about stays on this one for good.
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let affected = if has_soft {
+        let sql = format!(
+            "UPDATE \"{name}\" SET deleted_at = $1 WHERE deleted_at IS NULL{guard} RETURNING id"
+        );
+        let ids: Vec<(String,)> = sqlx::query_as(&sql).bind(&now).fetch_all(&mut *tx).await?;
+        if let Some(entity) = announced_as(&name) {
+            // A row whose id is not a UUID never travelled: there is nothing to tell.
+            for id in ids.iter().filter_map(|(id,)| Uuid::parse_str(id).ok()) {
+                sync_log::append_delete(&mut tx, device_id, entity, id).await?;
             }
         }
-    }
+        ids.len() as i64
+    } else {
+        let sql = format!("DELETE FROM \"{name}\"");
+        let r = sqlx::query(&sql).execute(&mut *tx).await?;
+        r.rows_affected() as i64
+    };
+    tx.commit().await?;
 
     let _ = sqlx::query(
         "INSERT INTO audit_log (id, action, entity_type, entity_id, payload, created_at) VALUES ($1,$2,$3,$4,$5,$6)",
@@ -1068,8 +1116,28 @@ mod tests {
     fn console_still_allows_ordinary_work() {
         assert!(parse_one_statement("SELECT * FROM clients").is_ok());
         assert!(parse_one_statement("SELECT * FROM fiscal_journal").is_ok());
-        assert!(parse_one_statement("UPDATE clients SET notes = 'x' WHERE id = 'a'").is_ok());
+        assert!(parse_one_statement("UPDATE company_cache SET name = 'x' WHERE id = 1").is_ok());
         assert!(parse_one_statement("WITH c AS (SELECT id FROM clients) SELECT * FROM c").is_ok());
+    }
+
+    #[test]
+    fn console_cannot_write_what_the_other_pcs_hold_a_copy_of() {
+        for table in SHARED_TABLES {
+            for sql in [
+                format!("UPDATE {table} SET updated_at = 'x'"),
+                format!("DELETE FROM \"{table}\""),
+                format!("INSERT INTO main.{table} (id) VALUES ('x')"),
+                format!("REPLACE INTO {table} (id) VALUES ('x')"),
+            ] {
+                assert!(parse_one_statement(&sql).is_err(), "should be refused: {sql}");
+            }
+        }
+        // Every table that can be emptied is either shared or this PC's own, on purpose.
+        let own: Vec<_> = BUSINESS_TABLES.iter().filter(|t| !SHARED_TABLES.contains(t)).collect();
+        assert_eq!(own, [&"company_cache"]);
+        for table in BUSINESS_TABLES.iter().filter(|t| can_clear_table(t)) {
+            assert_eq!(announced_as(table).is_some(), SHARED_TABLES.contains(table), "{table}");
+        }
     }
     use crate::local_server::db;
     use crate::local_server::state::LocalState;
@@ -1325,3 +1393,6 @@ mod tests {
         assert_eq!(none.total, 0);
     }
 }
+
+#[cfg(test)]
+mod replication_tests;
