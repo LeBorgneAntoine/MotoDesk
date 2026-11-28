@@ -11,14 +11,18 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::local_server::assistant::{
-    self, complete_chat_stream, Conversation, ConversationSummary,
-};
+use crate::local_server::assistant::access::{self, Access, DataAccess};
+use crate::local_server::assistant::agent::{self, AgentEvent, Run};
+use crate::local_server::assistant::mask::Vault;
+use crate::local_server::assistant::tools::{Page, Toolbox};
+use crate::local_server::assistant::{self, Conversation, ConversationSummary, Finished, Sent};
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
+use crate::local_server::local_accounts;
 use crate::local_server::secrets;
 use crate::local_server::state::SharedState;
 
@@ -31,6 +35,8 @@ pub fn router() -> Router<SharedState> {
                 .delete(delete_credentials),
         )
         .route("/api/assistant/test", post(test_connection))
+        .route("/api/assistant/access", get(get_access).put(put_access))
+        .route("/api/assistant/messages/:id/sent", get(get_sent))
         .route("/api/assistant/conversations", get(list_conversations))
         .route(
             "/api/assistant/conversations/:id",
@@ -184,6 +190,43 @@ async fn test_connection(
 }
 
 #[derive(Debug, Deserialize)]
+struct AccessBody {
+    level: DataAccess,
+}
+
+async fn get_access(State(state): State<SharedState>) -> LocalResult<Json<Access>> {
+    Ok(Json(access::load(&state.data_dir)))
+}
+
+async fn put_access(
+    State(state): State<SharedState>,
+    _admin: AdminUser,
+    Json(body): Json<AccessBody>,
+) -> LocalResult<Json<Access>> {
+    Ok(Json(access::store(&state.data_dir, body.level)?))
+}
+
+/// What was sent to the model holds the shop's data: someone must be signed in, as on the
+/// screens that show it.
+async fn get_sent(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> LocalResult<Json<Sent>> {
+    local_accounts::session_user(&state.db)
+        .await?
+        .ok_or(LocalError::Unauthorized)?;
+    Ok(Json(assistant::sent_for_message(&state.db, &id).await?))
+}
+
+/// What the model may read now: nothing while nobody is signed in.
+async fn data_access(state: &SharedState) -> LocalResult<DataAccess> {
+    Ok(match local_accounts::session_user(&state.db).await? {
+        Some(_) => access::load(&state.data_dir).level,
+        None => DataAccess::Off,
+    })
+}
+
+#[derive(Debug, Deserialize)]
 struct ChatBody {
     conversation_id: Option<String>,
     message: String,
@@ -201,8 +244,26 @@ enum ClientEvent {
     },
     #[serde(rename = "delta")]
     Delta { text: String },
+    /// Something the assistant is doing for this answer; sent again when it is over.
+    #[serde(rename = "step")]
+    Step {
+        id: String,
+        label: String,
+        state: &'static str,
+    },
+    /// A page was laid on the canvas.
+    #[serde(rename = "page")]
+    Page {
+        id: String,
+        title: String,
+        page: Box<Page>,
+    },
     #[serde(rename = "done")]
-    Done { title: String },
+    Done {
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
     #[serde(rename = "error")]
     Error { message: String },
 }
@@ -265,8 +326,12 @@ async fn chat(
         None => assistant::create_conversation(&state.db, &title).await?,
     };
 
+    let turn = assistant::one_answer_at_a_time(&conversation_id).await;
+    let level = data_access(&state).await?;
     let user = assistant::append_message(&state.db, &conversation_id, "user", &message).await?;
-    let history = assistant::history_for_model(&state.db, &conversation_id).await?;
+    let history = assistant::history_for_model(&state.db, &conversation_id, level).await?;
+    let vault = Vault::load(&state.db, &conversation_id).await?;
+    let tools = Toolbox::new(state.data_dir.clone(), level, vault);
     let assistant_msg =
         assistant::append_message(&state.db, &conversation_id, "assistant", "").await?;
 
@@ -278,67 +343,147 @@ async fn chat(
     };
     let _ = tx.send(Ok(sse_event(&start))).await;
 
-    let assistant_id = assistant_msg.id;
-    let db = state.db.clone();
-    let openrouter = state.openrouter_url.clone();
+    let today = chrono::Local::now().date_naive();
+    let mut messages =
+        vec![json!({ "role": "system", "content": assistant::system_prompt(level, today) })];
+    messages.extend(
+        history
+            .into_iter()
+            .filter(|(_, content)| !content.is_empty())
+            .map(|(role, content)| json!({ "role": role, "content": content })),
+    );
+    let run = Run {
+        base: state.openrouter_url.clone(),
+        key,
+        model,
+        messages,
+        tools,
+        shown: String::new(),
+        written: String::new(),
+        cost: None,
+        pages: 0,
+    };
+    let answer = Answer {
+        db: state.db.clone(),
+        conversation_id,
+        message_id: assistant_msg.id,
+        title: conv_title,
+        level,
+    };
     tokio::spawn(async move {
-        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
-        let complete = tokio::spawn({
-            let key = key.clone();
-            let model = model.clone();
-            async move {
-                complete_chat_stream(&openrouter, &key, &model, &history, &delta_tx).await
-            }
-        });
-
-        while let Some(text) = delta_rx.recv().await {
-            if tx
-                .send(Ok(sse_event(&ClientEvent::Delta { text })))
-                .await
-                .is_err()
-            {
-                while delta_rx.recv().await.is_some() {}
-                break;
-            }
-        }
-
-        match complete.await {
-            Ok(Ok(full)) => {
-                let body = if full.trim().is_empty() {
-                    "Le modèle n'a rien renvoyé.".to_string()
-                } else {
-                    full
-                };
-                let _ = assistant::update_message_content(&db, &assistant_id, &body).await;
-                let _ = assistant::upsert_markdown_artifact(&db, &conversation_id, "Réponse", &body)
-                    .await;
-                let _ = tx
-                    .send(Ok(sse_event(&ClientEvent::Done {
-                        title: conv_title,
-                    })))
-                    .await;
-            }
-            Ok(Err(err)) => {
-                let message = match err {
-                    LocalError::BadRequest(m) => m,
-                    other => other.to_string(),
-                };
-                let _ = assistant::update_message_content(&db, &assistant_id, &message).await;
-                let _ = tx
-                    .send(Ok(sse_event(&ClientEvent::Error { message })))
-                    .await;
-            }
-            Err(join) => {
-                let message = format!("Le flux s'est interrompu ({join}).");
-                let _ = assistant::update_message_content(&db, &assistant_id, &message).await;
-                let _ = tx
-                    .send(Ok(sse_event(&ClientEvent::Error { message })))
-                    .await;
-            }
-        }
+        answer.make(run, tx).await;
+        drop(turn);
     });
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+/// Where an answer goes as it is made.
+struct Answer {
+    db: sqlx::SqlitePool,
+    conversation_id: String,
+    message_id: String,
+    title: String,
+    level: DataAccess,
+}
+
+impl Answer {
+    /// Pass an event on, keeping the page it brings. A listener that is gone changes nothing.
+    async fn pass(&self, event: AgentEvent, tx: &mpsc::Sender<Result<Event, Infallible>>) {
+        let event = match event {
+            AgentEvent::Delta(text) => ClientEvent::Delta { text },
+            AgentEvent::Step { id, label, state } => ClientEvent::Step {
+                id,
+                label,
+                state: state.name(),
+            },
+            AgentEvent::Page(page) => {
+                match assistant::add_page(&self.db, &self.conversation_id, &page).await {
+                    Ok(id) => ClientEvent::Page {
+                        id,
+                        title: page.title.clone(),
+                        page,
+                    },
+                    Err(error) => {
+                        tracing::error!(%error, "a page of the assistant could not be kept");
+                        return;
+                    }
+                }
+            }
+        };
+        let _ = tx.send(Ok(sse_event(&event))).await;
+    }
+
+    async fn make(self, mut run: Run, tx: mpsc::Sender<Result<Event, Infallible>>) {
+        let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(64);
+        let work = tokio::spawn(async move {
+            let result = agent::run(&mut run, &events_tx).await;
+            (result, run)
+        });
+        while let Some(event) = events_rx.recv().await {
+            self.pass(event, &tx).await;
+        }
+
+        let (result, mut run) = match work.await {
+            Ok(done) => done,
+            Err(join) => {
+                let message = format!("Le flux s'est interrompu ({join}).");
+                let _ = assistant::update_message_content(&self.db, &self.message_id, &message).await;
+                let _ = tx.send(Ok(sse_event(&ClientEvent::Error { message }))).await;
+                return;
+            }
+        };
+        if let Err(error) = run.tools.vault.save(&self.db, &self.conversation_id).await {
+            tracing::error!(%error, "the assistant's placeholders could not be kept");
+        }
+
+        let failed = result.err().map(|error| match error {
+            LocalError::BadRequest(message) => message,
+            other => other.to_string(),
+        });
+        let notes = run.tools.notes.join("\n");
+        let (shown, mut written) = match &failed {
+            Some(message) => (message.clone(), message.clone()),
+            None if !run.shown.trim().is_empty() => (run.shown.clone(), run.written.clone()),
+            None => {
+                let nothing = if run.pages > 0 {
+                    "Le résultat est affiché sur le canevas."
+                } else {
+                    "Le modèle n'a rien renvoyé."
+                };
+                (nothing.to_string(), nothing.to_string())
+            }
+        };
+        if !notes.is_empty() {
+            written = format!("{written}\n\n{notes}");
+        }
+        let finished = Finished {
+            shown: &shown,
+            written: &written,
+            level: self.level,
+            sent: &run.messages,
+            cost: run.cost,
+        };
+        if let Err(error) = assistant::finish_message(&self.db, &self.message_id, finished).await {
+            tracing::error!(%error, "an answer of the assistant could not be kept");
+        }
+
+        let event = match failed {
+            Some(message) => ClientEvent::Error { message },
+            None => {
+                // Without a page, the answer itself is what the canvas shows.
+                if run.pages == 0 {
+                    let _ = assistant::upsert_markdown_artifact(&self.db, &self.conversation_id, "Réponse", &shown)
+                        .await;
+                }
+                ClientEvent::Done {
+                    title: self.title.clone(),
+                    cost_usd: run.cost,
+                }
+            }
+        };
+        let _ = tx.send(Ok(sse_event(&event))).await;
+    }
 }
 
 #[cfg(test)]
