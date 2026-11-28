@@ -17,7 +17,8 @@ use crate::local_server::db;
 use crate::local_server::fiscal::Register;
 use crate::local_server::state::{LocalState, SharedState};
 
-/// A `motodesk_<name>_<id>` folder in the system's temporary folder, removed with this value.
+/// A `motodesk_<name>_<id>` folder in the system's temporary folder, removed once this value is
+/// dropped: at once on Windows when no file in it is open, otherwise as the test program ends.
 /// A test that fails keeps its folder, to look at what it left.
 ///
 /// Declare it before whatever opens files in it, so that it is dropped after. A state keeps its
@@ -50,11 +51,23 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         if std::thread::panicking() {
             eprintln!("test folder kept: {}", self.0.display());
-        } else if !remove_within(&self.0, Duration::from_millis(100)) {
-            // A connection on its way back to the pool is held by a task of the test's runtime,
-            // and stays open until that runtime is gone: try again when the tests are over.
-            remove_at_exit(self.0.clone());
+            return;
         }
+        // Only Windows refuses to delete an open file. That matters: a test may keep a state's
+        // database after the state, and elsewhere the files would go from under it.
+        if cfg!(windows) {
+            // A program with a failing test ends without running what was left for its end, so
+            // the folders of the tests already over go as the others finish.
+            if let Ok(mut waiting) = AT_EXIT.lock() {
+                waiting.retain(|dir| !remove_within(dir, Duration::ZERO));
+            }
+            if remove_within(&self.0, Duration::from_millis(100)) {
+                return;
+            }
+        }
+        // Often on Windows too: a connection on its way back to the pool is held by a task of
+        // the test's runtime, and stays open until that runtime is gone.
+        remove_at_exit(self.0.clone());
     }
 }
 
@@ -350,6 +363,8 @@ impl crate::local_server::fiscal::keys::SigningKeychain for MemoryKeychain {
 mod tests {
     use super::*;
 
+    /// Elsewhere than on Windows the folder goes as the program ends, which a test cannot see.
+    #[cfg(windows)]
     #[tokio::test]
     async fn the_folder_of_a_shop_goes_with_it() {
         let state = shop().await;
@@ -358,6 +373,15 @@ mod tests {
         state.db.close().await;
         drop(state);
         assert!(!dir.exists(), "{} is left", dir.display());
+    }
+
+    #[tokio::test]
+    async fn a_database_kept_after_its_state_still_opens() {
+        let pool = shop().await.db.clone();
+        // Two at once, so that at least one of them opens the file anew.
+        let _first = pool.acquire().await.unwrap();
+        let mut second = pool.acquire().await.unwrap();
+        sqlx::query("SELECT COUNT(*) FROM app_settings").execute(&mut *second).await.unwrap();
     }
 
     #[test]
