@@ -358,6 +358,21 @@ impl Gallery {
                         .items_start()
                         .child(div().w(px(360.)).child(Composer::new("message", &self.message).on_send(|_, _| {})))
                         .child(div().w(px(360.)).child(Composer::new("message-busy", &self.message).loading(true).on_stop(|_, _| {})))
+                        .child(div().w(px(420.)).child(Chart::new(
+                            "chart-bar",
+                            ChartKind::Bar,
+                            vec![ChartPoint::new("Carte", 5200., "5 200 €"), ChartPoint::new("Espèces", 1800., "1 800 €"), ChartPoint::new("Chèque", 900., "900 €")],
+                        )))
+                        .child(div().w(px(420.)).child(Chart::new(
+                            "chart-line",
+                            ChartKind::Line,
+                            vec![ChartPoint::new("09/2026", 9000., "9 000 €"), ChartPoint::new("10/2026", 12400., "12 400 €"), ChartPoint::new("11/2026", 11800., "11 800 €")],
+                        )))
+                        .child(div().w(px(420.)).child(Chart::new(
+                            "chart-donut",
+                            ChartKind::Donut,
+                            vec![ChartPoint::new("Carte", 5200., "5 200 €"), ChartPoint::new("Espèces", 1800., "1 800 €"), ChartPoint::new("Chèque", 900., "900 €")],
+                        )))
                         .child(Activity::new([
                             ("Lecture : paiements", ActivityState::Done),
                             ("Lecture : inconnue", ActivityState::Failed),
@@ -599,6 +614,7 @@ impl Gallery {
                                 _ => Tag::new("Employé").status(Status::Muted).into_any_element(),
                             },
                         )
+                        .sortable(Some((0, false)), |_, _, _| {})
                         .auto_height()
                         .muted_rows(|row| row == 2),
                     ),

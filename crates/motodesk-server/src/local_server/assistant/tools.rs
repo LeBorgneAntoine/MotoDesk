@@ -14,6 +14,15 @@ use super::query::{self, QuerySpec, Table, MAX_LIMIT};
 
 const MAX_QUESTIONS: usize = 10;
 const MAX_BLOCKS: usize = 20;
+/// More points than these cannot be told apart in a chart.
+const MAX_BARS: usize = 60;
+const MAX_SLICES: usize = 12;
+const MAX_TIMELINE: usize = 100;
+/// The screens a link of a page may open.
+const SCREENS: [&str; 13] = [
+    "dashboard", "assistant", "clients", "atelier", "parc", "stock", "sales", "billing", "shared",
+    "templates", "employees", "data", "settings",
+];
 /// How many rows of an answer the model reads.
 const ROWS_FOR_MODEL: usize = 20;
 
@@ -26,6 +35,12 @@ enum Wanted {
     Text {
         markdown: String,
     },
+    Callout {
+        #[serde(default)]
+        tone: Tone,
+        text: String,
+    },
+    Divider,
     Kpis {
         items: Vec<WantedKpi>,
     },
@@ -36,6 +51,76 @@ enum Wanted {
         #[serde(default)]
         columns: Vec<String>,
     },
+    Chart {
+        style: ChartStyle,
+        source: String,
+        #[serde(default)]
+        title: Option<String>,
+        label: String,
+        value: String,
+    },
+    Card {
+        source: String,
+        #[serde(default)]
+        row: usize,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    Timeline {
+        source: String,
+        #[serde(default)]
+        title: Option<String>,
+        date: String,
+        label: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+    Links {
+        items: Vec<Link>,
+    },
+    Image {
+        /// The shop's logo, instead of a file of the shared folder.
+        #[serde(default)]
+        logo: bool,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        row: usize,
+        #[serde(default)]
+        caption: Option<String>,
+    },
+    Question {
+        question: String,
+        choices: Vec<String>,
+    },
+    Columns {
+        columns: Vec<Vec<Wanted>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartStyle {
+    Bar,
+    Line,
+    Donut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub label: String,
+    /// `#/screen` or an `https://` address.
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,8 +154,34 @@ struct WantedPage {
 pub enum Block {
     Heading { text: String },
     Text { markdown: String },
+    Callout { tone: Tone, text: String },
+    Divider,
     Kpis { items: Vec<Kpi> },
     Table { source: String, title: Option<String>, columns: Vec<String> },
+    Chart { style: ChartStyle, source: String, title: Option<String>, label: String, value: String },
+    /// One row of an answer, field by field.
+    Card { source: String, row: usize, title: Option<String> },
+    Timeline { source: String, title: Option<String>, date: String, label: String, detail: Option<String> },
+    Links { items: Vec<Link> },
+    /// `file`: a file of the shared folder, by identifier; without one, the shop's logo.
+    Image { file: Option<String>, caption: Option<String> },
+    Question { question: String, choices: Vec<String> },
+    Columns { columns: Vec<Vec<Block>> },
+}
+
+impl Block {
+    /// The answers this block shows.
+    fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
+        match self {
+            Block::Table { source, .. }
+            | Block::Chart { source, .. }
+            | Block::Card { source, .. }
+            | Block::Timeline { source, .. } => into.push(source),
+            Block::Kpis { items } => into.extend(items.iter().map(|item| item.source.as_str())),
+            Block::Columns { columns } => columns.iter().flatten().for_each(|block| block.sources(into)),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +208,57 @@ pub struct Page {
     pub title: String,
     pub blocks: Vec<Block>,
     pub sources: std::collections::BTreeMap<String, Source>,
+    /// When its figures were last read again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed_at: Option<String>,
+}
+
+/// An indicator from an answer.
+fn figure(table: &Table, stat: Stat, column: Option<&str>) -> Result<(String, i64), String> {
+    if stat == Stat::Rows {
+        return Ok(("integer".into(), table.row_count));
+    }
+    let name = column.ok_or("`column` manque pour cet indicateur.")?;
+    let (column, total) = table
+        .columns
+        .iter()
+        .zip(&table.totals)
+        .find(|(column, _)| column.name == name)
+        .ok_or_else(|| format!("Colonne inconnue « {name} »."))?;
+    let total = total.ok_or_else(|| format!("La colonne « {name} » ne s'additionne pas."))?;
+    let value = match stat {
+        Stat::Average if table.row_count == 0 => 0,
+        Stat::Average => (total as f64 / table.row_count as f64).round() as i64,
+        _ => total,
+    };
+    Ok((column.kind.clone(), value))
+}
+
+fn refresh_kpis(blocks: &mut [Block], sources: &std::collections::BTreeMap<String, Source>) {
+    for block in blocks {
+        match block {
+            Block::Kpis { items } => {
+                for item in items {
+                    let Some(source) = sources.get(&item.source) else { continue };
+                    if let Ok((_, value)) = figure(&source.table, item.stat, item.column.as_deref()) {
+                        item.value = value;
+                    }
+                }
+            }
+            Block::Columns { columns } => columns.iter_mut().for_each(|column| refresh_kpis(column, sources)),
+            _ => {}
+        }
+    }
+}
+
+/// Ask a page's questions again. No model is asked anything.
+pub async fn refresh(data_dir: &std::path::Path, page: &mut Page) -> Result<(), query::Refused> {
+    for source in page.sources.values_mut() {
+        source.table = query::run(data_dir, &source.spec).await?;
+    }
+    refresh_kpis(&mut page.blocks, &page.sources);
+    page.refreshed_at = Some(chrono::Utc::now().to_rfc3339());
+    Ok(())
 }
 
 struct Answered {
@@ -209,32 +371,30 @@ pub fn definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "show_page",
-                "description": "Affiche une page sur le canevas. Les tableaux et les chiffres viennent des réponses de query (source = q1…) : n'écris aucun chiffre toi-même dans les indicateurs, et ne les répète pas dans un bloc text. \
-                     Une demande de précision (« ajoute le téléphone ») se traite par une nouvelle question qui rend un seul tableau complet.",
+                "description": "Affiche une page sur le canevas. Les chiffres, tableaux, graphiques et fiches viennent des réponses de query (source = q1…) : n'écris aucun chiffre toi-même dans les indicateurs, et ne les répète pas dans un bloc text. Une demande de précision (« ajoute le téléphone ») se traite par une nouvelle question qui rend un seul tableau complet.\n\
+Blocs, chacun avec son `type` :\n\
+- heading {text} ; text {markdown} ; callout {tone: info|success|warning, text} ; divider\n\
+- kpis {items: [{label, source, stat: rows|total|average, column}]} (rows : nombre de lignes ; total : somme d'une colonne ; average : cette somme par ligne)\n\
+- table {source, title?, columns?}\n\
+- chart {style: bar|line|donut, source, title?, label: colonne des noms, value: colonne des nombres} (une évolution : group_by date:month puis style line ou bar)\n\
+- card {source, row?, title?} : une ligne détaillée, avec un bouton pour ouvrir la fiche\n\
+- timeline {source, title?, date, label, detail?} : des événements dans le temps\n\
+- links {items: [{label, target}]} : target = #/clients, #/sales, #/stock, #/atelier, #/billing… ou https://…\n\
+- image {logo: true} ou image {source: une question sur shared_files, row?, caption?}\n\
+- question {question, choices} : pour faire préciser une demande ambiguë, 2 à 6 réponses cliquables\n\
+- columns {columns: [[blocs], [blocs]]} : côte à côte",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "title": { "type": "string" },
-                        "blocks": { "type": "array", "items": { "anyOf": [
-                            { "type": "object", "properties": { "type": { "const": "heading" }, "text": { "type": "string" } }, "required": ["type", "text"] },
-                            { "type": "object", "properties": { "type": { "const": "text" }, "markdown": { "type": "string" } }, "required": ["type", "markdown"] },
-                            { "type": "object", "properties": { "type": { "const": "kpis" }, "items": { "type": "array", "items": {
-                                "type": "object",
-                                "properties": {
-                                    "label": { "type": "string" },
-                                    "source": { "type": "string" },
-                                    "stat": { "type": "string", "enum": ["rows", "total", "average"], "description": "rows : nombre de lignes ; total : somme d'une colonne ; average : cette somme divisée par le nombre de lignes." },
-                                    "column": { "type": "string" }
-                                },
-                                "required": ["label", "source", "stat"]
-                            } } }, "required": ["type", "items"] },
-                            { "type": "object", "properties": {
-                                "type": { "const": "table" },
-                                "source": { "type": "string" },
-                                "title": { "type": "string" },
-                                "columns": { "type": "array", "items": { "type": "string" } }
-                            }, "required": ["type", "source"] }
-                        ] } }
+                        "blocks": { "type": "array", "items": {
+                            "type": "object",
+                            "properties": { "type": { "type": "string", "enum": [
+                                "heading", "text", "callout", "divider", "kpis", "table", "chart", "card",
+                                "timeline", "links", "image", "question", "columns"
+                            ] } },
+                            "required": ["type"]
+                        } }
                     },
                     "required": ["title", "blocks"]
                 }
@@ -295,38 +455,33 @@ impl Toolbox {
 
     fn kpi(&self, wanted: &WantedKpi) -> Result<Kpi, String> {
         let table = &self.answered(&wanted.source)?.source.table;
-        let label = self.vault.reveal(&wanted.label);
-        let kpi = |kind: &str, value: i64| Kpi {
-            label: label.clone(),
-            kind: kind.to_string(),
+        let (kind, value) = figure(table, wanted.stat, wanted.column.as_deref())?;
+        Ok(Kpi {
+            label: self.vault.reveal(&wanted.label),
+            kind,
             value,
             source: wanted.source.clone(),
             stat: wanted.stat,
             column: wanted.column.clone(),
-        };
-        if wanted.stat == Stat::Rows {
-            return Ok(kpi("integer", table.row_count));
-        }
-        let name = wanted.column.as_deref().ok_or("`column` manque pour cet indicateur.")?;
-        let (column, total) = table
-            .columns
-            .iter()
-            .zip(&table.totals)
-            .find(|(column, _)| column.name == name)
-            .ok_or_else(|| format!("Colonne inconnue « {name} »."))?;
-        let total = total.ok_or_else(|| format!("La colonne « {name} » ne s'additionne pas."))?;
-        let value = match wanted.stat {
-            Stat::Average if table.row_count == 0 => 0,
-            Stat::Average => (total as f64 / table.row_count as f64).round() as i64,
-            _ => total,
-        };
-        Ok(kpi(&column.kind, value))
+        })
     }
 
-    fn block(&self, wanted: Wanted) -> Result<Block, String> {
+    /// The position of a column of an answer.
+    fn column(table: &Table, source: &str, name: &str) -> Result<usize, String> {
+        table
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| format!("Colonne inconnue « {name} » dans {source}."))
+    }
+
+    fn block(&self, wanted: Wanted, nested: bool) -> Result<Block, String> {
+        let titled = |title: Option<String>| title.map(|t| self.vault.reveal(&t));
         Ok(match wanted {
             Wanted::Heading { text } => Block::Heading { text: self.vault.reveal(&text) },
             Wanted::Text { markdown } => Block::Text { markdown: self.vault.reveal(&markdown) },
+            Wanted::Callout { tone, text } => Block::Callout { tone, text: self.vault.reveal(&text) },
+            Wanted::Divider => Block::Divider,
             Wanted::Kpis { items } => {
                 if items.is_empty() || items.len() > 6 {
                     return Err("Une rangée d'indicateurs en compte de 1 à 6.".into());
@@ -338,10 +493,98 @@ impl Toolbox {
                 if columns.is_empty() {
                     columns = table.columns.iter().map(|c| c.name.clone()).collect();
                 }
-                if let Some(unknown) = columns.iter().find(|name| !table.columns.iter().any(|c| &c.name == *name)) {
-                    return Err(format!("Colonne inconnue « {unknown} » dans {source}."));
+                for name in &columns {
+                    Self::column(table, &source, name)?;
                 }
-                Block::Table { source, title: title.map(|t| self.vault.reveal(&t)), columns }
+                Block::Table { source, title: titled(title), columns }
+            }
+            Wanted::Chart { style, source, title, label, value } => {
+                let table = &self.answered(&source)?.source.table;
+                Self::column(table, &source, &label)?;
+                let at = Self::column(table, &source, &value)?;
+                if !matches!(table.columns[at].kind.as_str(), "money" | "integer" | "quantity" | "number") {
+                    return Err(format!("Un graphique trace des nombres : « {value} » n'en est pas."));
+                }
+                let most = if style == ChartStyle::Donut { MAX_SLICES } else { MAX_BARS };
+                if table.rows.is_empty() || table.rows.len() > most {
+                    return Err(format!("Ce graphique trace de 1 à {most} points, {source} en a {} : regroupe ou limite la question.", table.rows.len()));
+                }
+                Block::Chart { style, source, title: titled(title), label, value }
+            }
+            Wanted::Card { source, row, title } => {
+                let table = &self.answered(&source)?.source.table;
+                if row >= table.rows.len() {
+                    return Err(format!("{source} n'a pas de ligne {row}."));
+                }
+                Block::Card { source, row, title: titled(title) }
+            }
+            Wanted::Timeline { source, title, date, label, detail } => {
+                let table = &self.answered(&source)?.source.table;
+                let at = Self::column(table, &source, &date)?;
+                if table.columns[at].kind != "date" {
+                    return Err(format!("« {date} » n'est pas une date."));
+                }
+                Self::column(table, &source, &label)?;
+                if let Some(detail) = &detail {
+                    Self::column(table, &source, detail)?;
+                }
+                if table.rows.len() > MAX_TIMELINE {
+                    return Err(format!("Une chronologie compte au plus {MAX_TIMELINE} entrées : limite la question."));
+                }
+                Block::Timeline { source, title: titled(title), date, label, detail }
+            }
+            Wanted::Links { items } => {
+                if items.is_empty() || items.len() > 8 {
+                    return Err("De 1 à 8 liens.".into());
+                }
+                for item in &items {
+                    let screen = item.target.strip_prefix("#/").is_some_and(|id| SCREENS.contains(&id));
+                    if !screen && !item.target.starts_with("https://") {
+                        return Err(format!("Un lien mène à un écran (#/{}) ou à une adresse https://.", SCREENS.join(", #/")));
+                    }
+                }
+                Block::Links {
+                    items: items.into_iter().map(|l| Link { label: self.vault.reveal(&l.label), target: l.target }).collect(),
+                }
+            }
+            Wanted::Image { logo, source, row, caption } => {
+                let file = match (logo, source) {
+                    (true, _) => None,
+                    (false, Some(source)) => {
+                        let table = &self.answered(&source)?.source.table;
+                        let at = table
+                            .columns
+                            .iter()
+                            .position(|c| c.kind == "file")
+                            .ok_or_else(|| format!("{source} n'a pas de colonne de fichiers (jeu shared_files)."))?;
+                        match table.rows.get(row).and_then(|cells| cells.get(at)) {
+                            Some(query::Cell::Record { id, .. }) => Some(id.clone()),
+                            _ => return Err(format!("{source} n'a pas de fichier à la ligne {row}.")),
+                        }
+                    }
+                    (false, None) => return Err("Une image est le logo (`logo`: true) ou un fichier (`source`).".into()),
+                };
+                Block::Image { file, caption: titled(caption) }
+            }
+            Wanted::Question { question, choices } => {
+                if !(2..=6).contains(&choices.len()) {
+                    return Err("Une question propose de 2 à 6 réponses.".into());
+                }
+                Block::Question {
+                    question: self.vault.reveal(&question),
+                    choices: choices.iter().map(|c| self.vault.reveal(c)).collect(),
+                }
+            }
+            Wanted::Columns { columns } => {
+                if nested || !(2..=3).contains(&columns.len()) {
+                    return Err("`columns` met 2 ou 3 colonnes côte à côte, sans autres colonnes à l'intérieur.".into());
+                }
+                Block::Columns {
+                    columns: columns
+                        .into_iter()
+                        .map(|column| column.into_iter().map(|b| self.block(b, true)).collect::<Result<Vec<_>, _>>())
+                        .collect::<Result<_, _>>()?,
+                }
             }
         })
     }
@@ -355,18 +598,12 @@ impl Toolbox {
             return error(format!("Une page compte de 1 à {MAX_BLOCKS} blocs."));
         }
         let written_title = wanted.title.clone();
-        let blocks = match wanted.blocks.into_iter().map(|b| self.block(b)).collect::<Result<Vec<_>, _>>() {
+        let blocks = match wanted.blocks.into_iter().map(|b| self.block(b, false)).collect::<Result<Vec<_>, _>>() {
             Ok(blocks) => blocks,
             Err(why) => return error(why),
         };
-        let used: Vec<&str> = blocks
-            .iter()
-            .flat_map(|block| match block {
-                Block::Table { source, .. } => vec![source.as_str()],
-                Block::Kpis { items } => items.iter().map(|item| item.source.as_str()).collect(),
-                _ => Vec::new(),
-            })
-            .collect();
+        let mut used = Vec::new();
+        blocks.iter().for_each(|block| block.sources(&mut used));
         let sources = self
             .answers
             .iter()
@@ -379,7 +616,7 @@ impl Toolbox {
             .filter_map(|a| serde_json::to_string(&a.asked).ok())
             .collect();
         self.notes.push(format!("[Page affichée « {written_title} » ; questions : {}]", questions.join(" ; ")));
-        let page = Page { title: self.vault.reveal(&written_title), blocks, sources };
+        let page = Page { title: self.vault.reveal(&written_title), blocks, sources, refreshed_at: None };
         Outcome { reply: json!({ "ok": true }), page: Some(page) }
     }
 }

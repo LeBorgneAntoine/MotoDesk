@@ -1,6 +1,7 @@
 //! The controls.
 
 mod button;
+mod chart;
 mod chat;
 mod combobox;
 mod content;
@@ -21,6 +22,7 @@ mod tooltip;
 mod wizard;
 
 pub use button::{Button, ButtonSize, ButtonVariant};
+pub use chart::{Chart, ChartKind, ChartPoint};
 pub use chat::{Activity, ActivityState, Composer, Prose};
 pub use combobox::{ComboModel, ComboOption, Combobox};
 pub use content::{

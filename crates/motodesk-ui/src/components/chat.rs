@@ -150,17 +150,25 @@ pub struct Prose {
     source: SharedString,
     compact: bool,
     on_link: Option<LinkHandler>,
+    ask_before_web: bool,
 }
 
 impl Prose {
     /// `id` must stay the same for the same text from one frame to the next.
     pub fn new(id: impl Into<ElementId>, source: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), source: source.into(), compact: false, on_link: None }
+        Self { id: id.into(), source: source.into(), compact: false, on_link: None, ask_before_web: false }
     }
 
     /// Tighter paragraphs, for a chat bubble.
     pub fn compact(mut self) -> Self {
         self.compact = true;
+        self
+    }
+
+    /// Web links go to [`Prose::on_link`] too, instead of straight to the browser: for text a
+    /// model wrote, whose address should be seen before it is followed.
+    pub fn ask_before_web(mut self) -> Self {
+        self.ask_before_web = true;
         self
     }
 
@@ -181,13 +189,13 @@ impl RenderOnce for Prose {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.ui();
         let (c, m) = (theme.colors, theme.m);
-        let on_link = self.on_link;
+        let (on_link, ask) = (self.on_link, self.ask_before_web);
         let gap = if self.compact { 0.5 } else { 0.75 };
         let text = TextView::markdown(self.id, self.source)
             .selectable(true)
             .style(TextViewStyle::default().paragraph_gap(rems(gap)))
             .on_link_click(move |url, _, window, cx| {
-                if is_web_link(url) {
+                if is_web_link(url) && !(ask && on_link.is_some()) {
                     cx.open_url(url);
                 } else if let Some(handler) = &on_link {
                     handler(url, window, cx);

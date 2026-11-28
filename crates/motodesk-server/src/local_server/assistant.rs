@@ -605,6 +605,31 @@ pub async fn sent_for_message(db: &SqlitePool, message_id: &str) -> LocalResult<
     Ok(Sent { messages: serde_json::from_str(&sent).unwrap_or(Value::Null), cost_usd })
 }
 
+/// A page of a canvas, with its title.
+pub async fn page(db: &SqlitePool, id: &str) -> LocalResult<(String, tools::Page)> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT title, payload_json FROM assistant_artifacts WHERE id = $1 AND kind = 'page'")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    let Some((title, payload)) = row else {
+        return Err(LocalError::NotFound);
+    };
+    let page = serde_json::from_str(&payload).map_err(|e| LocalError::Internal(e.into()))?;
+    Ok((title, page))
+}
+
+/// Keep a page's new figures.
+pub async fn keep_page(db: &SqlitePool, id: &str, page: &tools::Page) -> LocalResult<Value> {
+    let payload = serde_json::to_value(page).map_err(|e| LocalError::Internal(e.into()))?;
+    sqlx::query("UPDATE assistant_artifacts SET payload_json = $2 WHERE id = $1")
+        .bind(id)
+        .bind(payload.to_string())
+        .execute(db)
+        .await?;
+    Ok(payload)
+}
+
 /// Lay a new page on the conversation's canvas and open it.
 pub async fn add_page(db: &SqlitePool, conversation_id: &str, page: &tools::Page) -> LocalResult<String> {
     let id = Uuid::new_v4().to_string();
