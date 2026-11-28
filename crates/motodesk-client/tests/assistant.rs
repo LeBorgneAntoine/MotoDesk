@@ -11,7 +11,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use motodesk_client::assistant::{self, ArtifactBody, ChatEvent, ChatRequest, Role};
+use motodesk_client::assistant::{self, ArtifactBody, ChatEvent, ChatRequest, DataAccess, Role};
 use motodesk_client::local_account::{self, SetupPayload};
 use motodesk_client::{Client, Cloud, Local, TokenStore};
 use motodesk_server::local_server::state::SharedState;
@@ -111,6 +111,24 @@ async fn conversations_are_listed_opened_and_deleted() {
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
+#[tokio::test]
+async fn the_choice_of_what_may_be_sent_is_read_and_kept() {
+    let (api, state) = shop().await;
+    let never = assistant::access(&api).await.unwrap();
+    assert_eq!((never.chosen(), never.level, never.enabled), (false, DataAccess::Off, true));
+    assistant::store_key(&api, "sk-or-v1-abcdefghijkl").await.unwrap();
+    let refused = assistant::stream_chat(&api, &request("Bonjour", "openai/gpt-4.1"), |_| panic!("nothing is sent")).await.unwrap_err();
+    assert_eq!(refused.status, 409);
+
+    let chosen = assistant::set_access(&api, DataAccess::Protected, true).await.unwrap();
+    assert!(chosen.chosen());
+    assert_eq!(assistant::access(&api).await.unwrap(), chosen);
+    // Stopping when nothing is being written is not an error.
+    assistant::stop(&api, "no-such-conversation").await.unwrap();
+    assert!(assistant::sent(&api, "no-such-message").await.unwrap_err().is_not_found());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
 /// Answers like the service's chat route: an event stream, here cut at awkward places (in the
 /// middle of a line, in the middle of « é »).
 async fn written_in_pieces(Json(asked): Json<Value>) -> Response {
@@ -147,7 +165,7 @@ async fn an_answer_is_heard_piece_by_piece_in_order() {
             ChatEvent::Start { conversation_id: "c1".into(), user_message_id: "u1".into(), assistant_message_id: "a1".into() },
             ChatEvent::Delta { text: "Modèle openai/gpt-4.1 : ".into() },
             ChatEvent::Delta { text: "révision prévue.".into() },
-            ChatEvent::Done { title: "Révision".into() },
+            ChatEvent::Done { title: "Révision".into(), cost_usd: None },
         ]
     );
 

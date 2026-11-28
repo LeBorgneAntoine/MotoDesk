@@ -2,7 +2,7 @@
 //! here draws or calls the service.
 
 use chrono::{DateTime, Datelike as _, Local, Utc};
-use motodesk_client::assistant::{Artifact, ArtifactBody, ChatEvent, Conversation, ConversationSummary, Kpi, Message, Permission, Role, title_from_prompt};
+use motodesk_client::assistant::{Artifact, ArtifactBody, ChatEvent, Conversation, ConversationSummary, Kpi, Message, Permission, Role, StepState, title_from_prompt};
 
 use crate::assistant::Ids;
 
@@ -18,7 +18,7 @@ pub fn now() -> String {
 }
 
 fn message(id: String, role: Role, content: &str, now: &str) -> Message {
-    Message { id, role, content: content.to_string(), created_at: now.to_string() }
+    Message { id, role, content: content.to_string(), created_at: now.to_string(), cost_usd: None, has_sent: false }
 }
 
 pub fn empty(id: String, now: &str) -> Conversation {
@@ -77,8 +77,25 @@ fn answer(conversation: &mut Conversation) -> Option<&mut Message> {
     conversation.messages.last_mut().filter(|last| last.role == Role::Assistant)
 }
 
-/// What one event of the service does to the conversation.
-pub fn apply(conversation: &mut Conversation, event: &ChatEvent, turn: &Turn, now: &str) {
+/// One thing the assistant does for the answer being made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub id: String,
+    pub label: String,
+    pub state: StepState,
+}
+
+/// A step is told when it starts and again when it is over.
+pub fn keep_step(steps: &mut Vec<Step>, id: &str, label: &str, state: StepState) {
+    match steps.iter_mut().find(|step| step.id == id) {
+        Some(step) => step.state = state,
+        None => steps.push(Step { id: id.to_string(), label: label.to_string(), state }),
+    }
+}
+
+/// What one event of the service does to the conversation. `mirror`: the answer is also laid on
+/// the canvas, for a model that cannot lay pages itself.
+pub fn apply(conversation: &mut Conversation, event: &ChatEvent, turn: &Turn, now: &str, mirror: bool) {
     match event {
         ChatEvent::Start { conversation_id, user_message_id, assistant_message_id } => {
             conversation.id = conversation_id.clone();
@@ -93,28 +110,43 @@ pub fn apply(conversation: &mut Conversation, event: &ChatEvent, turn: &Turn, no
         ChatEvent::Delta { text } => {
             let Some(written) = answer(conversation) else { return };
             written.content.push_str(text);
-            let so_far = written.content.clone();
-            show_answer(conversation, &so_far);
+            if mirror {
+                let so_far = written.content.clone();
+                show_answer(conversation, &so_far);
+            }
         }
-        ChatEvent::Done { title } => {
+        // Steps are shown while the answer is made; they are not part of the conversation.
+        ChatEvent::Step { .. } => {}
+        ChatEvent::Page { id, title, page } => {
+            conversation.artifacts.retain(|artifact| &artifact.id != id);
+            conversation.artifacts.push(Artifact { id: id.clone(), title: title.clone(), body: ArtifactBody::Page(page.clone()) });
+            conversation.active_artifact_id = Some(id.clone());
+        }
+        ChatEvent::Done { title, cost_usd } => {
             if !title.is_empty() {
                 conversation.title = title.clone();
             }
+            if let Some(written) = answer(conversation) {
+                written.cost_usd = *cost_usd;
+                written.has_sent = true;
+            }
         }
         // What was already written stays; with nothing written, the reason stands as the answer.
-        ChatEvent::Error { message } => fail(conversation, message),
+        ChatEvent::Error { message } => fail(conversation, message, mirror),
     }
     conversation.updated_at = now.to_string();
 }
 
 /// The answer could not be written (or not to the end): an answer left empty says why.
-pub fn fail(conversation: &mut Conversation, reason: &str) {
+pub fn fail(conversation: &mut Conversation, reason: &str, mirror: bool) {
     let Some(written) = answer(conversation) else { return };
     if written.content.is_empty() {
         written.content = reason.to_string();
     }
     let shown = written.content.clone();
-    show_answer(conversation, &shown);
+    if mirror {
+        show_answer(conversation, &shown);
+    }
 }
 
 /// Where a conversation goes in the list once the service has recorded or renamed it: first.
@@ -137,6 +169,22 @@ pub const SUGGESTIONS: [Suggestion; 4] = [
     Suggestion { id: "stock", label: "Stock bas", description: "Indicateurs de démo", prompt: "Quels articles sont en stock bas ?" },
     Suggestion { id: "devis", label: "Créer un devis", description: "Demande d'autorisation", prompt: "Prépare un devis pour Dupont Jean — révision 600 km" },
     Suggestion { id: "mois", label: "Résumé du mois", description: "Note sur le canevas", prompt: "Fais-moi un résumé d'activité du mois" },
+];
+
+/// (label, question) offered with a key, once the model may read the data.
+pub const DATA_QUESTIONS: [(&str, &str); 4] = [
+    ("Meilleurs payeurs", "Quels clients ont payé plus de 300 € ce mois-ci ?"),
+    ("Encaissements", "Combien avons-nous encaissé ce mois-ci, par moyen de paiement ?"),
+    ("Factures du mois", "Liste les factures validées de ce mois-ci avec leur montant et ce qui est réglé."),
+    ("Nouveaux clients", "Quels clients ont été créés ce mois-ci ?"),
+];
+
+/// The same, while the model reads none of the data.
+pub const PLAIN_QUESTIONS: [(&str, &str); 4] = [
+    ("Relance", "Rédige un message de relance poli pour une facture impayée."),
+    ("Contrôle 600 km", "Propose la liste des contrôles d'une révision des 600 km."),
+    ("Annonce", "Rédige l'annonce d'une moto d'occasion à vendre, avec des champs à compléter."),
+    ("Hivernage", "Explique à un client comment préparer sa moto pour l'hiver."),
 ];
 
 pub const STUB_REPLY: &str = "L'assistant n'est pas encore connecté à un modèle. Configurez une clé OpenRouter dans Paramètres › Assistant. En attendant, les suggestions montrent le canevas.";
@@ -266,6 +314,7 @@ pub fn relative(iso: &str, now: DateTime<Utc>) -> String {
 pub fn artifact_meta(artifact: &Artifact) -> String {
     match &artifact.body {
         ArtifactBody::Markdown(_) => "Document".to_string(),
+        ArtifactBody::Page(_) => "Page".to_string(),
         ArtifactBody::Table { rows, .. } => format!("{} ligne(s)", rows.len()),
         ArtifactBody::Kpis(items) => format!("{} indicateur(s)", items.len()),
         ArtifactBody::Permission { status, .. } => status.label().to_string(),
@@ -309,19 +358,20 @@ mod tests {
         let turn = begin(&mut open, "Révision", &mut ids, NOW);
         let conversation = open.as_mut().unwrap();
 
-        apply(conversation, &start(), &turn, NOW);
+        apply(conversation, &start(), &turn, NOW, true);
         assert_eq!(recorded_id(Some(conversation)).as_deref(), Some("c1"));
         assert_eq!(conversation.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["u1", "a1"]);
         assert!(conversation.artifacts.is_empty(), "nothing on the canvas before the first words");
 
-        apply(conversation, &delta("## Révision\n"), &turn, NOW);
-        apply(conversation, &delta("- vidange"), &turn, NOW);
+        apply(conversation, &delta("## Révision\n"), &turn, NOW, true);
+        apply(conversation, &delta("- vidange"), &turn, NOW, true);
         assert_eq!(conversation.messages[1].content, "## Révision\n- vidange");
         // One document, rewritten as the answer grows.
         assert_eq!(conversation.artifacts.len(), 1);
         assert_eq!(conversation.active_artifact().map(|a| &a.body), Some(&ArtifactBody::Markdown("## Révision\n- vidange".into())));
 
-        apply(conversation, &ChatEvent::Done { title: "Révision des 600 km".into() }, &turn, "2026-11-26T10:00:09+00:00");
+        apply(conversation, &ChatEvent::Done { title: "Révision des 600 km".into(), cost_usd: Some(0.001) }, &turn, "2026-11-26T10:00:09+00:00", true);
+        assert_eq!((conversation.messages[1].cost_usd, conversation.messages[1].has_sent), (Some(0.001), true));
         assert_eq!((conversation.title.as_str(), conversation.updated_at.as_str()), ("Révision des 600 km", "2026-11-26T10:00:09+00:00"));
 
         // The next exchange of the same conversation writes over the same document.
@@ -329,9 +379,29 @@ mod tests {
         let next = begin(&mut open, "Et les pneus ?", &mut ids, NOW);
         let conversation = open.as_mut().unwrap();
         assert_eq!(conversation.title, "Révision des 600 km");
-        apply(conversation, &delta("À contrôler."), &next, NOW);
+        apply(conversation, &delta("À contrôler."), &next, NOW, true);
         assert_eq!(conversation.artifacts.len(), 1);
         assert_eq!(conversation.active_artifact().map(|a| &a.body), Some(&ArtifactBody::Markdown("À contrôler.".into())));
+    }
+
+    #[test]
+    fn a_page_takes_the_canvas_and_the_answer_stays_in_the_conversation() {
+        let (mut open, mut ids) = (None, Ids::default());
+        let turn = begin(&mut open, "Qui a payé ?", &mut ids, NOW);
+        let conversation = open.as_mut().unwrap();
+        let page = ChatEvent::Page { id: "p1".into(), title: "Payeurs".into(), page: Default::default() };
+        apply(conversation, &page, &turn, NOW, false);
+        apply(conversation, &delta("Deux clients."), &turn, NOW, false);
+        apply(conversation, &page, &turn, NOW, false);
+        assert_eq!(conversation.artifacts.len(), 1, "the same page told twice is one page");
+        assert_eq!(conversation.active_artifact().map(|a| (a.title.as_str(), artifact_meta(a))), Some(("Payeurs", "Page".to_string())));
+        assert_eq!(conversation.messages[1].content, "Deux clients.");
+
+        let mut steps = Vec::new();
+        keep_step(&mut steps, "0-0", "Lecture : paiements", StepState::Running);
+        keep_step(&mut steps, "1-0", "Mise en page", StepState::Running);
+        keep_step(&mut steps, "0-0", "Lecture : paiements", StepState::Done);
+        assert_eq!(steps.iter().map(|s| (s.id.as_str(), s.state)).collect::<Vec<_>>(), [("0-0", StepState::Done), ("1-0", StepState::Running)]);
     }
 
     #[test]
@@ -339,7 +409,7 @@ mod tests {
         let (mut open, mut ids) = (None, Ids::default());
         let turn = begin(&mut open, "Révision", &mut ids, NOW);
         let conversation = open.as_mut().unwrap();
-        apply(conversation, &ChatEvent::Done { title: String::new() }, &turn, NOW);
+        apply(conversation, &ChatEvent::Done { title: String::new(), cost_usd: None }, &turn, NOW, true);
         assert_eq!(conversation.title, "Révision");
     }
 
@@ -348,7 +418,7 @@ mod tests {
         let (mut open, mut ids) = (None, Ids::default());
         let turn = begin(&mut open, "Révision", &mut ids, NOW);
         let conversation = open.as_mut().unwrap();
-        apply(conversation, &ChatEvent::Error { message: "Clé OpenRouter refusée.".into() }, &turn, NOW);
+        apply(conversation, &ChatEvent::Error { message: "Clé OpenRouter refusée.".into() }, &turn, NOW, true);
         assert_eq!(conversation.messages[1].content, "Clé OpenRouter refusée.");
         assert_eq!(conversation.active_artifact().map(|a| &a.body), Some(&ArtifactBody::Markdown("Clé OpenRouter refusée.".into())));
 
@@ -356,8 +426,8 @@ mod tests {
         let mut open = None;
         let turn = begin(&mut open, "Révision", &mut ids, NOW);
         let conversation = open.as_mut().unwrap();
-        apply(conversation, &delta("Vidange, puis"), &turn, NOW);
-        fail(conversation, "Flux OpenRouter interrompu.");
+        apply(conversation, &delta("Vidange, puis"), &turn, NOW, true);
+        fail(conversation, "Flux OpenRouter interrompu.", true);
         assert_eq!(conversation.messages[1].content, "Vidange, puis");
     }
 
@@ -389,6 +459,7 @@ mod tests {
                 ArtifactBody::Permission { .. } => "permission",
                 ArtifactBody::Markdown(_) => "markdown",
                 ArtifactBody::Question { .. } => "question",
+                ArtifactBody::Page(_) => "page",
             })
             .collect();
         assert_eq!(kinds, ["table", "kpis", "permission", "markdown"]);

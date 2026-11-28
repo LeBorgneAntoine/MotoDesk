@@ -21,7 +21,7 @@ mod tooltip;
 mod wizard;
 
 pub use button::{Button, ButtonSize, ButtonVariant};
-pub use chat::{Composer, Prose};
+pub use chat::{Activity, ActivityState, Composer, Prose};
 pub use combobox::{ComboModel, ComboOption, Combobox};
 pub use content::{
     Alert, Divider, Heading, HeadingSize, Picture, Preformatted, ProgressBar, Spinner, StateKind, StateView, Status, Tag, Tone,
@@ -36,7 +36,7 @@ pub use data::{
 };
 pub use document::{PageShape, PageView};
 pub use icon::{Icon, IconName, IconSize};
-pub use layout::{FilterRail, PageToolbar, Sidebar, SidebarItem, StatusBar, StatusBarButton, TitleBar};
+pub use layout::{FilterRail, PageToolbar, Sidebar, SidebarItem, SplitPane, StatusBar, StatusBarButton, TitleBar};
 pub use logo::Logo;
 pub use menu::{MenuEntry, MenuGroup, MenuStrip, pressed_shortcut, typing_in_a_field, with_context_menu};
 pub use notifications::{Notice, NoticeAction, NotificationBell};

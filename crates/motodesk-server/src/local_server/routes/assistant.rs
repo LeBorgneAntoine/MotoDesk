@@ -37,6 +37,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/assistant/test", post(test_connection))
         .route("/api/assistant/access", get(get_access).put(put_access))
         .route("/api/assistant/messages/:id/sent", get(get_sent))
+        .route("/api/assistant/conversations/:id/stop", post(stop_answer))
         .route("/api/assistant/conversations", get(list_conversations))
         .route(
             "/api/assistant/conversations/:id",
@@ -192,6 +193,32 @@ async fn test_connection(
 #[derive(Debug, Deserialize)]
 struct AccessBody {
     level: DataAccess,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Stop the answer being made. What it wrote so far is kept; nothing more is asked of the model.
+async fn stop_answer(Path(id): Path<String>) -> StatusCode {
+    assistant::stop_answer(&id);
+    StatusCode::NO_CONTENT
+}
+
+/// Nothing is sent until someone chose what may be, nor while the assistant is turned off.
+fn may_send(data_dir: &std::path::Path) -> LocalResult<()> {
+    let access = access::load(data_dir);
+    if access.chosen_at.is_none() {
+        return Err(LocalError::Conflict(
+            "Avant le premier message, un administrateur doit choisir sur l'écran de l'assistant ce qui peut être envoyé.".into(),
+        ));
+    }
+    if !access.enabled {
+        return Err(LocalError::Conflict("L'assistant est désactivé sur ce poste.".into()));
+    }
+    Ok(())
 }
 
 async fn get_access(State(state): State<SharedState>) -> LocalResult<Json<Access>> {
@@ -203,7 +230,7 @@ async fn put_access(
     _admin: AdminUser,
     Json(body): Json<AccessBody>,
 ) -> LocalResult<Json<Access>> {
-    Ok(Json(access::store(&state.data_dir, body.level)?))
+    Ok(Json(access::store(&state.data_dir, body.level, body.enabled)?))
 }
 
 /// What was sent to the model holds the shop's data: someone must be signed in, as on the
@@ -305,6 +332,7 @@ async fn chat(
     }
     let model = assistant::parse_model_slug(&body.model)?;
     let key = require_stored_key(secrets::load_openrouter_key(&state.data_dir)?)?;
+    may_send(&state.data_dir)?;
 
     let title = assistant::title_from_prompt(&message);
     let mut conv_title = title.clone();
@@ -363,7 +391,9 @@ async fn chat(
         cost: None,
         pages: 0,
     };
+    let stoppable = assistant::Stoppable::new(&conversation_id);
     let answer = Answer {
+        stop: stoppable.asked.clone(),
         db: state.db.clone(),
         conversation_id,
         message_id: assistant_msg.id,
@@ -372,6 +402,7 @@ async fn chat(
     };
     tokio::spawn(async move {
         answer.make(run, tx).await;
+        drop(stoppable);
         drop(turn);
     });
 
@@ -380,6 +411,7 @@ async fn chat(
 
 /// Where an answer goes as it is made.
 struct Answer {
+    stop: std::sync::Arc<tokio::sync::Notify>,
     db: sqlx::SqlitePool,
     conversation_id: String,
     message_id: String,
@@ -416,8 +448,19 @@ impl Answer {
 
     async fn make(self, mut run: Run, tx: mpsc::Sender<Result<Event, Infallible>>) {
         let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(64);
+        let stop = self.stop.clone();
         let work = tokio::spawn(async move {
-            let result = agent::run(&mut run, &events_tx).await;
+            // Giving up the answer closes its stream: nothing more is generated or paid for.
+            let result = tokio::select! {
+                result = agent::run(&mut run, &events_tx) => result,
+                _ = stop.notified() => {
+                    let said = if run.written.is_empty() { "Réponse interrompue." } else { "\n\n(Réponse interrompue.)" };
+                    run.written.push_str(said);
+                    run.shown.push_str(said);
+                    let _ = events_tx.send(AgentEvent::Delta(said.to_string())).await;
+                    Ok(())
+                }
+            };
             (result, run)
         });
         while let Some(event) = events_rx.recv().await {
@@ -471,8 +514,8 @@ impl Answer {
         let event = match failed {
             Some(message) => ClientEvent::Error { message },
             None => {
-                // Without a page, the answer itself is what the canvas shows.
-                if run.pages == 0 {
+                // A model that cannot lay pages has its answer shown on the canvas.
+                if run.pages == 0 && self.level == DataAccess::Off {
                     let _ = assistant::upsert_markdown_artifact(&self.db, &self.conversation_id, "Réponse", &shown)
                         .await;
                 }

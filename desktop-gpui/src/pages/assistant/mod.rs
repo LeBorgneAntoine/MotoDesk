@@ -1,21 +1,25 @@
 //! The Assistant: the conversations of this PC on the left, the exchange in the middle, and on
-//! the right the canvas where the answer is laid out.
+//! the right the canvas where pages are laid out.
 //!
-//! With an OpenRouter key on this PC, a message goes to the model and its answer is written as
-//! it arrives. Without one, the screen is a demonstration: the suggestions show what the canvas
-//! can hold, with made-up data, and nothing is asked of anyone.
+//! With an OpenRouter key on this PC, a message goes to the model: its answer is written as it
+//! arrives, and the pages it lays take the canvas. Nothing is sent before an administrator has
+//! chosen what may be. Without a key, the screen is a demonstration: the suggestions show what
+//! the canvas can hold, with made-up data, and nothing is asked of anyone.
 
+mod canvas;
+mod sent;
 mod thread;
 
 use chrono::Utc;
-use motodesk_client::assistant::{self, Artifact, ArtifactBody, ChatEvent, ChatRequest, Conversation, ConversationSummary, Permission, Role};
+use motodesk_client::assistant::{self, Access, Artifact, ArtifactBody, ChatEvent, ChatRequest, Conversation, ConversationSummary, DataAccess, Permission, Role, StepState};
 use motodesk_client::ApiResult;
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
-use self::thread::{SUGGESTIONS, Turn};
+use self::thread::{DATA_QUESTIONS, PLAIN_QUESTIONS, SUGGESTIONS, Step, Turn};
 use crate::assistant::AssistantState;
+use crate::auth::AuthStore;
 use crate::backend::ApiExt as _;
 use crate::format::humanize_error;
 use crate::router::{self, Router};
@@ -37,6 +41,10 @@ const LINKABLE: [&str; 13] = [
     router::SETTINGS,
 ];
 
+fn open_settings(cx: &mut App) {
+    Router::global(cx).update(cx, |router, cx| router.go_with(router::SETTINGS, [("cat", "assistant")], cx));
+}
+
 /// A link of the assistant that is not a web page: only a screen of the app is followed.
 fn follow_link(url: &str, cx: &mut App) {
     if let Some(screen) = url.strip_prefix("#/").and_then(|id| LINKABLE.into_iter().find(|known| *known == id)) {
@@ -49,6 +57,14 @@ pub struct AssistantPage {
     configured: Option<bool>,
     /// The service could not say: the screen falls back to the demonstration, and says why.
     credentials_error: Option<String>,
+    /// What was chosen to be sent; `None` until the service has said.
+    access: Option<Access>,
+    /// What is being done for the answer.
+    steps: Vec<Step>,
+    /// Stop was asked before the service had named the conversation.
+    stop_asked: bool,
+    /// The canvas takes the whole width, the conversation folded away.
+    wide: bool,
     /// The conversations the service keeps, the latest first. Empty without a key.
     recorded: Vec<ConversationSummary>,
     active: Option<Conversation>,
@@ -86,6 +102,10 @@ impl AssistantPage {
         let mut page = Self {
             configured: None,
             credentials_error: None,
+            access: None,
+            steps: Vec::new(),
+            stop_asked: false,
+            wide: false,
             recorded: Vec::new(),
             active: None,
             turn: None,
@@ -106,23 +126,80 @@ impl AssistantPage {
         cx.api(
             |client| async move {
                 let status = assistant::credentials(&client).await?;
-                let recorded = if status.configured { assistant::conversations(&client).await.unwrap_or_default() } else { Vec::new() };
-                Ok((status.configured, recorded))
+                if !status.configured {
+                    return Ok((false, Vec::new(), None));
+                }
+                let recorded = assistant::conversations(&client).await.unwrap_or_default();
+                Ok((true, recorded, Some(assistant::access(&client).await?)))
             },
-            |this, answer: ApiResult<(bool, Vec<ConversationSummary>)>, cx| {
+            |this, answer: ApiResult<(bool, Vec<ConversationSummary>, Option<Access>)>, cx| {
                 match answer {
-                    Ok((configured, recorded)) => {
+                    Ok((configured, recorded, access)) => {
                         this.configured = Some(configured);
                         this.recorded = recorded;
+                        this.access = access;
                     }
                     Err(error) => {
                         this.credentials_error = Some(humanize_error(&error, "Impossible de lire la configuration OpenRouter."));
                         this.configured = Some(false);
                     }
                 }
+                // Back from another screen: the conversation that was open is opened again.
+                let last = AssistantState::global(cx).read(cx).last_open.clone();
+                if let Some(id) = last.filter(|id| this.active.is_none() && this.rail(cx).iter().any(|row| &row.id == id)) {
+                    this.open(id, cx);
+                }
                 cx.notify();
             },
         );
+    }
+
+    /// Whether messages may go to a model.
+    fn ready(&self) -> bool {
+        !self.live() || self.access.as_ref().is_some_and(|access| access.chosen() && access.enabled)
+    }
+
+    /// Whether the answer is also laid on the canvas: a model without the data lays no page.
+    fn mirrors(&self) -> bool {
+        self.access.as_ref().is_none_or(|access| access.level == DataAccess::Off)
+    }
+
+    fn choose(&mut self, level: DataAccess, window: &mut Window, cx: &mut Context<Self>) {
+        cx.api_in(
+            window,
+            move |client| async move { assistant::set_access(&client, level, true).await },
+            |this, answer, window, cx| {
+                match answer {
+                    Ok(access) => this.access = Some(access),
+                    Err(error) => toast::error(humanize_error(&error, "Ce choix n'a pas pu être enregistré."), window, cx),
+                }
+                this.draft.focus(window, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn show_sent(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.api_in(
+            window,
+            move |client| async move { assistant::sent(&client, &message_id).await },
+            |_, answer, window, cx| match answer {
+                Ok(what) => sent::open(what, window, cx),
+                Err(error) => toast::error(humanize_error(&error, "Impossible de lire ce qui a été envoyé."), window, cx),
+            },
+        );
+    }
+
+    /// The Stop button: the service stops asking the model, and the answer ends where it is.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        match thread::recorded_id(self.active.as_ref()).filter(|_| dev::scripted_answer().is_none()) {
+            Some(id) => cx.api(move |client| async move { assistant::stop(&client, &id).await }, |_, _: ApiResult<()>, _| {}),
+            None if self.live() && dev::scripted_answer().is_none() => self.stop_asked = true,
+            None => {
+                self.stop_listening();
+                cx.notify();
+            }
+        }
     }
 
     fn live(&self) -> bool {
@@ -144,6 +221,8 @@ impl AssistantPage {
         self.listening = None;
         self.turn = None;
         self.stream_error = None;
+        self.steps.clear();
+        self.stop_asked = false;
     }
 
     /// A demonstration conversation changed: the copy that outlives this screen follows.
@@ -159,6 +238,7 @@ impl AssistantPage {
         self.stop_listening();
         self.opens += 1;
         self.active = None;
+        AssistantState::global(cx).update(cx, |state, _| state.last_open = None);
         self.draft.clear(window, cx);
         self.draft.focus(window, cx);
         cx.notify();
@@ -170,6 +250,7 @@ impl AssistantPage {
         }
         self.stop_listening();
         self.opens += 1;
+        AssistantState::global(cx).update(cx, |state, _| state.last_open = Some(id.clone()));
         if !self.live() {
             self.active = AssistantState::global(cx).read(cx).demo.iter().find(|kept| kept.id == id).cloned();
             self.log.scroll_to_bottom();
@@ -240,7 +321,7 @@ impl AssistantPage {
 
     fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.draft.trimmed(cx) else { return };
-        if self.streaming() {
+        if self.streaming() || !self.ready() {
             return;
         }
         self.draft.clear(window, cx);
@@ -248,15 +329,17 @@ impl AssistantPage {
     }
 
     fn suggest(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(suggestion) = SUGGESTIONS.get(index) else { return };
-        if self.streaming() {
+        if self.streaming() || !self.ready() {
             return;
         }
         self.draft.clear(window, cx);
         if self.live() {
-            self.send_live(suggestion.prompt.to_string(), cx);
+            let questions = if self.mirrors() { PLAIN_QUESTIONS } else { DATA_QUESTIONS };
+            let Some((_, question)) = questions.get(index) else { return };
+            self.send_live(question.to_string(), cx);
             return;
         }
+        let Some(suggestion) = SUGGESTIONS.get(index) else { return };
         let (reply, artifact) = AssistantState::global(cx).update(cx, |state, _| thread::demo_turn(suggestion.id, &mut state.ids));
         self.send_demo(suggestion.prompt, reply, Some(artifact), cx);
     }
@@ -278,6 +361,8 @@ impl AssistantPage {
         let turn = state.update(cx, |state, _| thread::begin(&mut self.active, &prompt, &mut state.ids, &thread::now()));
         self.turn = Some(turn);
         self.stream_error = None;
+        self.steps.clear();
+        self.stop_asked = false;
         self.log.scroll_to_bottom();
         self.listening = Some(match dev::scripted_answer() {
             Some(text) => dev::play(text, request, cx),
@@ -292,13 +377,23 @@ impl AssistantPage {
 
     /// One event of the answer being written.
     fn heard(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        let mirror = self.mirrors();
         let (Some(conversation), Some(turn)) = (self.active.as_mut(), self.turn.as_ref()) else { return };
-        thread::apply(conversation, &event, turn, &thread::now());
+        thread::apply(conversation, &event, turn, &thread::now(), mirror);
         match &event {
             // Recorded, or renamed: the conversation takes its place at the top of the list.
-            ChatEvent::Start { .. } | ChatEvent::Done { .. } => thread::list_first(&mut self.recorded, conversation),
+            ChatEvent::Start { conversation_id, .. } => {
+                thread::list_first(&mut self.recorded, conversation);
+                let id = conversation_id.clone();
+                AssistantState::global(cx).update(cx, |state, _| state.last_open = Some(id));
+                if std::mem::take(&mut self.stop_asked) {
+                    self.stop(cx);
+                }
+            }
+            ChatEvent::Done { .. } => thread::list_first(&mut self.recorded, conversation),
             ChatEvent::Error { message } => self.stream_error = Some(message.clone()),
-            ChatEvent::Delta { .. } => {}
+            ChatEvent::Step { id, label, state } => thread::keep_step(&mut self.steps, id, label, *state),
+            ChatEvent::Delta { .. } | ChatEvent::Page { .. } => {}
         }
         self.log.scroll_to_bottom();
         cx.notify();
@@ -310,8 +405,9 @@ impl AssistantPage {
         self.turn = None;
         if let Err(error) = result {
             let reason = humanize_error(&error, "Impossible de joindre l'assistant.");
+            let mirror = self.mirrors();
             if let Some(conversation) = self.active.as_mut() {
-                thread::fail(conversation, &reason);
+                thread::fail(conversation, &reason, mirror);
             }
             self.stream_error = Some(reason);
         }
@@ -388,9 +484,7 @@ impl AssistantPage {
             .unwrap_or_else(|| "Ajoutez une clé API pour parler au modèle. Les suggestions restent une démonstration du canevas.".to_string());
         div().flex_none().child(
             Alert::info().flush().title("OpenRouter non configuré").child(
-                col().gap(m.space_1).items_start().child(reason).child(Button::new("assistant-open-settings").link().small().label("Ouvrir les réglages").on_click(
-                    |_, _, cx| Router::global(cx).update(cx, |router, cx| router.go_with(router::SETTINGS, [("cat", "assistant")], cx)),
-                )),
+                col().gap(m.space_1).items_start().child(reason).child(Button::new("assistant-open-settings").link().small().label("Ouvrir les réglages").on_click(|_, _, cx| open_settings(cx))),
             ),
         )
     }
@@ -461,54 +555,132 @@ impl AssistantPage {
             .into_any_element()
     }
 
-    fn composer(&self, cx: &mut Context<Self>) -> Composer {
-        let page = cx.entity();
-        Composer::new("assistant-composer", &self.draft)
+    fn composer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.ready() {
+            return self.notice(cx);
+        }
+        let theme = cx.ui().clone();
+        let (c, m) = (theme.colors, theme.m);
+        let (page, stopping) = (cx.entity(), cx.entity());
+        let composer = Composer::new("assistant-composer", &self.draft)
             .loading(self.streaming())
             .on_send(move |window, cx| page.update(cx, |this, cx| this.send_draft(window, cx)))
+            .on_stop(move |_, cx| stopping.update(cx, |this, cx| this.stop(cx)));
+        let level = self.access.as_ref().filter(|_| self.live()).map(|access| match access.level {
+            DataAccess::Off => "Sans accès à vos données.",
+            DataAccess::Protected => "Lit vos données ; noms et coordonnées restent sur ce poste.",
+            DataAccess::Full => "Lit vos données telles quelles, noms et coordonnées compris.",
+        });
+        col()
+            .w_full()
+            .gap(m.space_1)
+            .child(composer)
+            .when_some(level, |this, level| {
+                this.child(
+                    row()
+                        .gap(m.space_2)
+                        .flex_wrap()
+                        .fs(m.fs_xs)
+                        .text_color(c.text_muted)
+                        .child(level)
+                        .child(Button::new("assistant-access").link().small().label("Changer").on_click(|_, _, cx| open_settings(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// In place of the field until messages may be sent: what leaves the PC, and the choice.
+    fn notice(&self, cx: &mut Context<Self>) -> AnyElement {
+        let m = cx.ui().m;
+        if self.access.is_none() {
+            return div().flex().justify_center().child(Spinner::new()).into_any_element();
+        }
+        let admin = AuthStore::global(cx).read(cx).is_admin();
+        if self.access.as_ref().is_some_and(|access| access.chosen()) {
+            let alert = Alert::info().title("Assistant désactivé").child("Un administrateur l'a désactivé sur ce poste.");
+            return col()
+                .w_full()
+                .gap(m.space_2)
+                .child(alert)
+                .when(admin, |this| {
+                    this.child(row().justify_end().child(Button::new("assistant-enable").label("Ouvrir les réglages").on_click(|_, _, cx| open_settings(cx))))
+                })
+                .into_any_element();
+        }
+        let card = Alert::warning().title("Avant le premier message").child(
+            col()
+                .gap(m.space_2)
+                .child("Vos messages et la suite de la conversation sont envoyés à OpenRouter, puis au fournisseur du modèle choisi. Seuls des fournisseurs qui ne gardent pas les échanges pour entraîner leurs modèles sont sollicités.")
+                .child("Pour répondre sur votre atelier, l'assistant peut aussi lire vos clients, paiements et ventes. En mode protégé, les noms, téléphones, e-mails, adresses et notes sont remplacés par des repères avant l'envoi ; les montants, dates et références partent tels quels, comme ce que vous tapez vous-même."),
+        );
+        let choices: AnyElement = if admin {
+            col()
+                .w_full()
+                .gap(m.space_2)
+                .child(Button::new("assistant-access-protected").primary().full_width().label("Autoriser en mode protégé").on_click(cx.listener(|this, _, window, cx| this.choose(DataAccess::Protected, window, cx))))
+                .child(Button::new("assistant-access-off").full_width().label("Discuter sans mes données").on_click(cx.listener(|this, _, window, cx| this.choose(DataAccess::Off, window, cx))))
+                .into_any_element()
+        } else {
+            Alert::info().child("Un administrateur doit faire ce choix une première fois sur ce poste.").into_any_element()
+        };
+        col().w_full().gap(m.space_2).child(card).child(choices).into_any_element()
     }
 
     /// The exchange: an invitation while nothing was said, then the messages and the field.
     fn chat(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.ui().clone();
         let (c, m) = (theme.colors, theme.m);
-        let pane = col().flex_1().min_w(px(280.)).min_h_0().bg(c.bg_app).border_r_1().border_color(c.border);
+        let pane = col().size_full().min_w_0().min_h_0().bg(c.bg_app);
         let messages = self.active.as_ref().map(|open| open.messages.as_slice()).unwrap_or_default();
         if messages.is_empty() {
-            let lead = if self.live() {
+            let lead = if self.live() && !self.ready() {
+                "Les chiffres et les tableaux de l'atelier s'affichent à droite, une fois le choix ci-dessous fait."
+            } else if !self.live() {
+                "Recherche, documents, stock, atelier — l'assistant agira ici. Les suggestions ci-dessous montrent le canevas tant qu'aucune clé n'est configurée."
+            } else if self.mirrors() {
                 "Posez une question : le modèle répond ici, le canevas à droite."
             } else {
-                "Recherche, documents, stock, atelier — l'assistant agira ici. Les suggestions ci-dessous montrent le canevas tant qu'aucune clé n'est configurée."
+                "Posez une question sur l'atelier : les chiffres et les tableaux s'affichent à droite."
             };
-            let live = self.live();
-            let suggestions: Vec<Div> = SUGGESTIONS.iter().enumerate().map(|(index, suggestion)| {
-                // With a key the tile asks the model its question; without, it says what it demonstrates.
-                div().w(relative(0.5)).child(
-                    TileButton::new(("assistant-suggestion", index), suggestion.label)
+            // (label, line under it)
+            let offered: Vec<(&str, &str)> = if !self.live() {
+                SUGGESTIONS.iter().map(|s| (s.label, s.description)).collect()
+            } else if self.mirrors() {
+                PLAIN_QUESTIONS.to_vec()
+            } else {
+                DATA_QUESTIONS.to_vec()
+            };
+            let suggestions: Vec<Div> = offered.into_iter().enumerate().map(|(index, (label, line))| {
+                div().w_full().child(
+                    TileButton::new(("assistant-suggestion", index), label)
                         .icon(IconName::Sparkles)
-                        .description(if live { suggestion.prompt } else { suggestion.description })
-                        .divided(index % 2 == 1)
+                        .description(line)
                         .on_click(cx.listener(move |this, _, window, cx| this.suggest(index, window, cx))),
                 )
             })
             .collect();
-            return pane.justify_center().items_center().child(
-                col()
-                    .w_full()
-                    .max_w(px(560.))
-                    .items_center()
-                    .gap(m.space_4)
-                    .p(m.space_6)
-                    .child(Heading::new("Comment puis-je aider ?").size(HeadingSize::Xl2))
-                    .child(div().fs(m.fs_sm).text_color(c.text_muted).text_center().child(lead))
-                    .child(self.composer(cx))
-                    .child(row().w_full().flex_wrap().bg(c.bg_surface).border_1().border_color(c.border).children(suggestions)),
+            let ready = self.ready();
+            return pane.child(
+                div().id("assistant-welcome").size_full().overflow_y_scroll().child(
+                    col()
+                        .w_full()
+                        .max_w(px(560.))
+                        .mx_auto()
+                        .items_center()
+                        .gap(m.space_4)
+                        .p(m.space_6)
+                        .child(Heading::new("Comment puis-je aider ?").size(HeadingSize::Xl2))
+                        .child(div().fs(m.fs_sm).text_color(c.text_muted).text_center().child(lead))
+                        .child(self.composer(cx))
+                        .when(ready, |this| this.child(col().w_full().bg(c.bg_surface).border_1().border_color(c.border).children(suggestions))),
+                ),
             );
         }
 
         let streaming = self.streaming();
         let last = messages.len() - 1;
-        let bubbles = messages.iter().enumerate().map(|(index, message)| {
+        let mut bubbles = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
             let mine = message.role == Role::User;
             let who = row()
                 .gap(m.space_1)
@@ -519,18 +691,51 @@ impl AssistantPage {
                 .text_color(c.text_muted)
                 .child(Icon::new(if mine { IconName::User } else { IconName::Bot }).color(c.text_muted))
                 .child(if mine { "VOUS" } else { "ASSISTANT" });
+            let steps = (!mine && index == last && !self.steps.is_empty()).then(|| {
+                Activity::new(self.steps.iter().map(|step| {
+                    let state = match step.state {
+                        StepState::Running => ActivityState::Running,
+                        StepState::Done => ActivityState::Done,
+                        StepState::Failed => ActivityState::Failed,
+                    };
+                    (step.label.clone(), state)
+                }))
+            });
             let body = div().px(m.space_3).py(m.space_2).fs(m.fs_md).text_color(c.text);
             let body = if mine {
-                body.bg(c.accent_soft).child(message.content.clone())
+                Some(body.bg(c.accent_soft).child(message.content.clone()))
             } else if message.content.is_empty() && streaming && index == last {
-                body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(Spinner::new())
+                self.steps.is_empty().then(|| body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(Spinner::new()))
             } else {
-                body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(
+                Some(body.bg(c.bg_surface).border_1().border_color(c.border_subtle).child(
                     Prose::new(ElementId::Name(format!("assistant-message-{}", message.id).into()), message.content.clone()).compact().on_link(|url, _, cx| follow_link(url, cx)),
-                )
+                ))
             };
-            col().max_w(px(672.)).gap(m.space_1).when(mine, |this| this.self_end().items_end()).child(who).child(body)
-        });
+            let sent = (!mine && message.has_sent && self.live()).then(|| {
+                let id = message.id.clone();
+                let label = match message.cost_usd {
+                    Some(cost) => format!("Ce qui a été envoyé · {}", sent::cost_in_dollars(cost)),
+                    None => "Ce qui a été envoyé".to_string(),
+                };
+                row().child(
+                    Button::new(("assistant-sent-open", index))
+                        .link()
+                        .small()
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| this.show_sent(id.clone(), window, cx))),
+                )
+            });
+            bubbles.push(
+                col()
+                    .max_w(px(672.))
+                    .gap(m.space_1)
+                    .when(mine, |this| this.self_end().items_end())
+                    .child(who)
+                    .when_some(steps, |this, steps| this.child(steps))
+                    .when_some(body, |this, body| this.child(body))
+                    .when_some(sent, |this, sent| this.child(sent)),
+            );
+        }
         pane.child(
             div()
                 .id("assistant-log")
@@ -538,13 +743,13 @@ impl AssistantPage {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.log)
-                .child(col().p(m.space_4).gap(m.space_3).children(bubbles.collect::<Vec<_>>())),
+                .child(col().p(m.space_4).gap(m.space_3).children(bubbles)),
         )
         .when_some(self.stream_error.clone(), |this, error| this.child(div().flex_none().px(m.space_4).py(m.space_2).fs(m.fs_sm).text_color(c.danger).child(error)))
         .child(div().flex_none().px(m.space_4).py(m.space_3).bg(c.bg_surface).border_t_1().border_color(c.border).child(self.composer(cx)))
     }
 
-    /// What the assistant laid out: a document, a table, indicators, a request for permission.
+    /// What the assistant laid out: a page, a document, a request for permission.
     fn canvas(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.ui().clone();
         let (c, m) = (theme.colors, theme.m);
@@ -560,17 +765,26 @@ impl AssistantPage {
             .border_color(c.border)
             .child(div().flex_1().min_w_0().one_line().child(Heading::new(artifact.map_or("Canevas".to_string(), |shown| shown.title.clone())).size(HeadingSize::Sm).tone(Tone::Muted)))
             .child(
+                IconButton::new("assistant-wide", if self.wide { IconName::Minimize2 } else { IconName::Maximize2 })
+                    .title(if self.wide { "Revoir la conversation" } else { "Canevas en pleine largeur" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wide = !this.wide;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 IconButton::new("assistant-artifacts", IconName::Layers)
                     .title("Documents et canevas de la conversation")
                     .on_click(cx.listener(|this, _, window, cx| this.list_artifacts(window, cx))),
             );
-        let page = |content: AnyElement| div().w_full().max_w(px(760.)).mx_auto().p(m.space_6).child(content).into_any_element();
+        let page = |content: AnyElement| div().w_full().max_w(px(960.)).mx_auto().p(m.space_6).child(content).into_any_element();
         let body: AnyElement = match artifact.map(|shown| (shown.id.clone(), &shown.body)) {
             None => StateView::empty()
                 .icon(IconName::LayoutTemplate)
                 .title("Canevas vide")
-                .body("L'assistant affichera ici documents, tableaux, graphiques et demandes d'autorisation.")
+                .body("L'assistant affichera ici ses pages : indicateurs, tableaux et documents.")
                 .into_any_element(),
+            Some((id, ArtifactBody::Page(shown))) => page(canvas::page(&id, shown, follow_link, cx)),
             Some((id, ArtifactBody::Markdown(text))) => page(
                 Prose::new(ElementId::Name(format!("assistant-canvas-{id}").into()), text.clone()).on_link(|url, _, cx| follow_link(url, cx)).into_any_element(),
             ),
@@ -628,8 +842,8 @@ impl AssistantPage {
             Some((_, ArtifactBody::Question { prompt })) => page(Alert::info().title("Question").child(prompt.clone()).into_any_element()),
         };
         col()
-            .flex_1()
-            .min_w(px(320.))
+            .size_full()
+            .min_w_0()
             .min_h_0()
             .bg(c.bg_surface)
             .child(head)
@@ -640,6 +854,7 @@ impl AssistantPage {
 fn artifact_icon(body: &ArtifactBody) -> IconName {
     match body {
         ArtifactBody::Markdown(_) => IconName::FileText,
+        ArtifactBody::Page(_) => IconName::LayoutDashboard,
         ArtifactBody::Table { .. } => IconName::Table,
         ArtifactBody::Kpis(_) => IconName::Gauge,
         ArtifactBody::Permission { .. } => IconName::Shield,
@@ -653,11 +868,16 @@ impl Render for AssistantPage {
         if self.configured.is_none() {
             return col().size_full().bg(c.bg_app).child(StateView::loading());
         }
+        let work: AnyElement = if self.wide {
+            self.canvas(cx).into_any_element()
+        } else {
+            SplitPane::new("assistant-split", self.chat(cx), self.canvas(cx)).left_width(px(400.), px(300.)..px(720.)).into_any_element()
+        };
         col()
             .size_full()
             .bg(c.bg_app)
             .when(!self.live(), |this| this.child(self.banner(cx)))
-            .child(row().flex_1().min_h_0().items_stretch().child(self.history(cx)).child(self.chat(cx)).child(self.canvas(cx)))
+            .child(row().flex_1().min_h_0().items_stretch().child(self.history(cx)).child(div().flex_1().min_w_0().h_full().child(work)))
     }
 }
 
@@ -684,7 +904,7 @@ mod dev {
         let letters: Vec<char> = text.chars().collect();
         events.extend(letters.chunks(9).map(|piece| ChatEvent::Delta { text: piece.iter().collect() }));
         // An empty title keeps the one on screen, as the service's does for a conversation under way.
-        events.push(ChatEvent::Done { title: String::new() });
+        events.push(ChatEvent::Done { title: String::new(), cost_usd: None });
         cx.spawn(async move |page, cx| {
             for event in events {
                 cx.background_executor().timer(std::time::Duration::from_millis(45)).await;
