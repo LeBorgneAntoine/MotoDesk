@@ -2,7 +2,7 @@
 //! and however long B was away. Same harness as `network_tests` (real HTTP between them), with
 //! the real till code doing the work.
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
 use motodesk_core::entity::EntityType;
@@ -15,6 +15,7 @@ use crate::local_server::{backup, db, fiscal};
 use crate::local_server::local_accounts;
 use crate::local_server::mesh::network_tests::serve;
 use crate::local_server::mesh::{self, catchup, join, PeerInfo};
+use crate::local_server::routes::catalog::{settings_delete, settings_put, settings_put_key};
 use crate::local_server::routes::pos::{checkout, CheckoutBody, CheckoutPayment};
 use crate::local_server::routes::sales::{compute, LineInputBody};
 use crate::local_server::state::SharedState;
@@ -306,4 +307,150 @@ async fn a_restored_pc_does_not_reuse_invoice_numbers() {
     assert_eq!(references(&b).await, after);
     assert_eq!(refused(&b).await, Vec::<String>::new());
     assert_eq!(count(&b, "SELECT stock_milli FROM products").await, 7_000);
+}
+
+const CITY: &str = "contact.city";
+
+/// A setting saved on a PC as the settings screen would.
+async fn set_city(pc: &SharedState, city: &str) {
+    let _ = settings_put_key(State(pc.clone()), Path(CITY.into()), Json(json!({ "value": city }))).await.unwrap();
+}
+
+/// "Réinitialiser" on the settings screen.
+async fn reset_city(pc: &SharedState) {
+    settings_delete(State(pc.clone()), Path(CITY.into())).await.unwrap();
+}
+
+/// The city this PC prints; `None` when the setting was reset.
+async fn city(pc: &SharedState) -> Option<String> {
+    sqlx::query_scalar("SELECT json_extract(value, '$') FROM app_settings WHERE key = $1 AND deleted_at IS NULL")
+        .bind(CITY)
+        .fetch_optional(&pc.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_setting_reset_on_one_pc_is_reset_on_the_other() {
+    let (a, peer_a, b) = two_pcs().await;
+    set_city(&a, "Nantes").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(city(&b).await.as_deref(), Some("Nantes"));
+
+    reset_city(&a).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(city(&b).await, None);
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0);
+
+    // Unlike a deleted record, a setting can be given a value again, the same one included.
+    set_city(&a, "Nantes").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(city(&b).await.as_deref(), Some("Nantes"));
+}
+
+/// Both PCs change a setting before hearing from each other: the later change stands on both.
+#[tokio::test]
+async fn the_later_of_two_changes_to_a_setting_stands_on_both_pcs() {
+    let (a, peer_a, b) = two_pcs().await;
+    set_city(&a, "Nantes").await;
+    set_city(&b, "Vannes").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    catchup::pull_from(&a, &serve(&b).await).await.unwrap();
+    assert_eq!(city(&a).await.as_deref(), Some("Vannes"));
+    assert_eq!(city(&b).await.as_deref(), Some("Vannes"));
+}
+
+/// Saving a form sends values nobody touched: that is not a change, and undoes none.
+#[tokio::test]
+async fn saving_a_setting_unchanged_does_not_undo_a_change_made_elsewhere() {
+    let (a, peer_a, b) = two_pcs().await;
+    set_city(&a, "Nantes").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    set_city(&b, "Vannes").await;
+    let form = json!({ CITY: "Nantes", "contact.postal_code": "44000" });
+    let _ = settings_put(State(a.clone()), Json(form)).await.unwrap();
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    catchup::pull_from(&a, &serve(&b).await).await.unwrap();
+    assert_eq!(city(&a).await.as_deref(), Some("Vannes"));
+    assert_eq!(city(&b).await.as_deref(), Some("Vannes"));
+}
+
+fn setting_op(device: Uuid, seq: i64, kind: OpKind, minute: i64, value: &str) -> ChangeLogEntry {
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, CITY.as_bytes());
+    let payload = match kind {
+        OpKind::Delete => json!({ "key": CITY }),
+        _ => json!({ "key": CITY, "value": value }),
+    };
+    let mut change = op(device, seq, EntityType::AppSetting, id, payload);
+    change.op = kind;
+    // Later than anything the fixture wrote.
+    change.created_at = Utc::now() + chrono::Duration::minutes(minute);
+    change
+}
+
+/// A write, a reset and a new write end the same way whatever order they are received in, on a
+/// PC that has the setting and on one that never did.
+#[tokio::test]
+async fn a_setting_ends_the_same_whatever_order_its_changes_arrive_in() {
+    let device = Uuid::new_v4();
+    let history = [
+        setting_op(device, 1, OpKind::Update, 1, "Nantes"),
+        setting_op(device, 2, OpKind::Delete, 2, ""),
+        setting_op(device, 3, OpKind::Update, 3, "Vannes"),
+    ];
+    for (length, expected) in [(2, None), (3, Some("Vannes"))] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for had_it in [true, false] {
+                let b = shop().await;
+                if !had_it {
+                    sqlx::query("DELETE FROM app_settings WHERE key = $1").bind(CITY).execute(&b.db).await.unwrap();
+                }
+                for at in order.into_iter().filter(|at| *at < length) {
+                    mesh::apply_batch(&b, vec![history[at].clone()]).await.unwrap();
+                }
+                assert_eq!(city(&b).await.as_deref(), expected, "{order:?} of {length}, had it: {had_it}");
+                assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0, "{order:?}");
+            }
+        }
+    }
+}
+
+/// Before this was fixed, a received reset was set aside for good, and every later change to
+/// the same setting queued behind it. Both go through with the next changes received.
+#[tokio::test]
+async fn a_reset_left_waiting_by_an_earlier_version_goes_through() {
+    let b = shop().await;
+    let device = Uuid::new_v4();
+    let reset = setting_op(device, 1, OpKind::Delete, 1, "");
+    let again = setting_op(device, 2, OpKind::Update, 2, "Vannes");
+    for waiting in [&reset, &again] {
+        sqlx::query(
+            "INSERT INTO change_log (id, device_id, seq, entity_type, entity_id, op, payload, field_meta, created_at, synced_to_cloud, relayed)
+             VALUES ($1,$2,$3,'app_setting',$4,$5,$6,'{}',$7,0,0)",
+        )
+        .bind(waiting.id.to_string())
+        .bind(device.to_string())
+        .bind(waiting.seq)
+        .bind(waiting.entity_id.to_string())
+        .bind(waiting.op.as_str())
+        .bind(waiting.payload.to_string())
+        .bind(waiting.created_at.to_rfc3339())
+        .execute(&b.db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sync_deferred (change_id, entity_type, entity_id, deferred_at) VALUES ($1,'app_setting',$2,$3)")
+            .bind(waiting.id.to_string())
+            .bind(waiting.entity_id.to_string())
+            .bind(Utc::now().to_rfc3339())
+            .execute(&b.db)
+            .await
+            .unwrap();
+    }
+
+    let client = Uuid::new_v4();
+    let unrelated = op(device, 3, EntityType::Client, client, json!({ "id": client.to_string(), "last_name": "Girard" }));
+    mesh::apply_batch(&b, vec![unrelated]).await.unwrap();
+
+    assert_eq!(city(&b).await.as_deref(), Some("Vannes"));
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0);
 }

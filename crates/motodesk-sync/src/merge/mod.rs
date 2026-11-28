@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use motodesk_core::entity::{is_sealed, SYNC_META_KEYS};
+use motodesk_core::entity::{is_sealed, EntityType, SYNC_META_KEYS};
 use motodesk_core::sync::SyncConflictRecord;
 use motodesk_core::sync::{ChangeLogEntry, EntitySnapshot, FieldMetaMap, OpKind};
 use serde_json::{json, Value};
@@ -37,11 +37,51 @@ pub fn apply_operation(
         return Ok(refusal);
     }
 
+    if op.entity_type == EntityType::AppSetting {
+        return apply_setting(local, op);
+    }
+
     match op.op {
         OpKind::Insert => apply_insert(local, op),
         OpKind::Update => apply_update(local, op),
         OpKind::Delete => apply_delete(local, op),
     }
+}
+
+/// A setting is one value under a name, written and put back to its default over and over.
+/// It is taken whole, and the later of two writes or resets stands. Unlike a record, which
+/// stays deleted, a setting written after a reset is there again.
+fn apply_setting(
+    local: Option<&EntitySnapshot>,
+    op: &ChangeLogEntry,
+) -> Result<ApplyResult, SyncError> {
+    ensure_object(&op.payload)?;
+
+    if let Some(row) = local {
+        if op.created_at < row.deleted_at.unwrap_or(row.updated_at) {
+            return Ok(ApplyResult {
+                outcome: ApplyOutcome::SkippedStale,
+                snapshot: Some(row.clone()),
+                conflicts: vec![],
+            });
+        }
+    }
+
+    let snapshot = EntitySnapshot {
+        entity_type: op.entity_type,
+        entity_id: op.entity_id,
+        row_version: local.map_or(0, |row| row.row_version).max(op.seq).max(1),
+        deleted_at: (op.op == OpKind::Delete).then_some(op.created_at),
+        updated_at: op.created_at,
+        payload: op.payload.clone(),
+        field_meta: op.field_meta.clone(),
+    };
+
+    Ok(ApplyResult {
+        outcome: ApplyOutcome::Applied,
+        snapshot: Some(snapshot),
+        conflicts: vec![],
+    })
 }
 
 /// Returns the outcome to use instead of merging, when the target must not move.

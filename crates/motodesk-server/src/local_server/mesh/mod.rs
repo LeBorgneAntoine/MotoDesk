@@ -726,7 +726,7 @@ async fn apply_op_to_sqlite(
     use motodesk_core::sync::OpKind;
     use motodesk_sync::{apply_operation, ApplyOutcome};
 
-    let snapshot = load_snapshot(tx, op.entity_type, op.entity_id).await?;
+    let snapshot = load_snapshot(tx, op.entity_type, op.entity_id, &op.payload).await?;
     let result = apply_operation(snapshot.as_ref(), op)
         .map_err(|e| LocalError::Internal(anyhow::anyhow!(e)))?;
 
@@ -739,13 +739,14 @@ async fn apply_op_to_sqlite(
         // A delete is a tombstone, not a row to write back: persisting the
         // snapshot would set `deleted_at` to NULL again and the record would
         // come back to life. A delete for a row we never had has nothing to
-        // delete and must not invent an empty one.
+        // delete and must not invent an empty one. A reset setting is the
+        // exception: waiting for it would hold back every later value too.
         Some(snap) if snap.deleted_at.is_some() => {
-            if !known_locally {
+            if !known_locally && op.entity_type != motodesk_core::entity::EntityType::AppSetting {
                 return Ok(Applied::WaitsForRow);
             }
-            soft_delete_entity(tx, op.entity_type, op.entity_id, snap.deleted_at.unwrap_or(op.created_at))
-                .await?;
+            let at = snap.deleted_at.unwrap_or(op.created_at);
+            soft_delete_entity(tx, op.entity_type, op.entity_id, &op.payload, at).await?;
         }
         Some(snap) => {
             // The merge takes any journal row it has not seen: what arrives through sync is
@@ -757,7 +758,7 @@ async fn apply_op_to_sqlite(
             persist_snapshot(tx, &snap).await?
         }
         None if op.op == OpKind::Delete => {
-            soft_delete_entity(tx, op.entity_type, op.entity_id, op.created_at).await?;
+            soft_delete_entity(tx, op.entity_type, op.entity_id, &op.payload, op.created_at).await?;
         }
         None => {}
     }
