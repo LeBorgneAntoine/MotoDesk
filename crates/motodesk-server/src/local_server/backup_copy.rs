@@ -163,15 +163,12 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::local_server::backup::export;
-    use crate::local_server::test_support::shop;
-    use uuid::Uuid;
+    use crate::local_server::test_support::{shop, TestDir};
 
     const PASSWORD: &str = "un-mot-de-passe-solide";
 
-    fn folder() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("motodesk_copy_{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn folder() -> TestDir {
+        TestDir::new("copy")
     }
 
     #[tokio::test]

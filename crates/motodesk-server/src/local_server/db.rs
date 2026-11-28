@@ -516,12 +516,11 @@ mod cloud_url_tests {
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+    use crate::local_server::test_support::TestDir;
     use std::borrow::Cow;
 
-    fn scratch() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("motodesk_migrate_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn scratch() -> TestDir {
+        TestDir::new("migrate")
     }
 
     /// The structure as it was once: only the updates up to `version`.

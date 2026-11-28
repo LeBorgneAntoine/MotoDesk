@@ -45,6 +45,10 @@ pub struct LocalState {
     pub catchup_lock: tokio::sync::Mutex<()>,
     /// Notified when the shared folder changes here, so the other PCs are told to come and look.
     pub shared_signal: Notify,
+    /// In tests, the folder `data_dir` points to, removed with the state. Keep it after `db`:
+    /// fields are dropped in order, and the database is let go of first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) test_dir: Option<crate::local_server::test_support::TestDir>,
 }
 
 impl LocalState {
@@ -81,6 +85,8 @@ impl LocalState {
             catchup_signal: Notify::new(),
             catchup_lock: tokio::sync::Mutex::new(()),
             shared_signal: Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_dir: None,
         }
     }
 

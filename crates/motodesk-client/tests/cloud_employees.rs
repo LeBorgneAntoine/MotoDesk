@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use motodesk_client::employees::{self, CreateEmployee, Role, UpdateEmployee};
 use motodesk_client::{Client, Cloud, Local, TokenBundle, TokenStore};
+use motodesk_server::local_server::test_support::TestDir;
 use serde_json::{json, Value};
 
 /// (verb, path, bearer token, body) of every request the stand-in received.
@@ -54,7 +55,8 @@ async fn stand_in(State(seen): State<Seen>, request: Request) -> Response {
     }
 }
 
-async fn client(access_token: &str) -> (Client, Seen) {
+/// The folder is where the client keeps its session: hold it as long as the client.
+async fn client(access_token: &str) -> (Client, Seen, TestDir) {
     let seen: Seen = Arc::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -63,7 +65,7 @@ async fn client(access_token: &str) -> (Client, Seen) {
         let _ = axum::serve(listener, app).await;
     });
 
-    let dir = std::env::temp_dir().join(format!("motodesk_cloud_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("cloud");
     let client = Client::new(Local::new(Router::new(), "unused"), Cloud::new(format!("http://{address}")), TokenStore::in_dir(&dir));
     let session: TokenBundle = serde_json::from_value(json!({
         "access_token": access_token, "access_expires_in": 900, "refresh_token": "", "refresh_expires_in": 0,
@@ -71,12 +73,12 @@ async fn client(access_token: &str) -> (Client, Seen) {
     }))
     .unwrap();
     client.set_tokens(Some(session));
-    (client, seen)
+    (client, seen, dir)
 }
 
 #[tokio::test]
 async fn every_team_call_reaches_the_cloud_with_the_session_and_the_right_shape() {
-    let (api, seen) = client("access-1").await;
+    let (api, seen, _dir) = client("access-1").await;
 
     let team = employees::list(&api).await.unwrap();
     assert_eq!(team.len(), 1);
@@ -128,7 +130,7 @@ async fn every_team_call_reaches_the_cloud_with_the_session_and_the_right_shape(
 
 #[tokio::test]
 async fn a_refusal_from_the_cloud_comes_back_with_its_message() {
-    let (api, _) = client("stale").await;
+    let (api, _, _dir) = client("stale").await;
     let refused = employees::list(&api).await.unwrap_err();
     assert_eq!((refused.status, refused.code.as_str(), refused.message.as_str()), (401, "unauthorized", "Session expirée."));
 }

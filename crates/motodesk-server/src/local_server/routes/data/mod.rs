@@ -1140,12 +1140,12 @@ mod tests {
         }
     }
     use crate::local_server::db;
-    use crate::local_server::state::LocalState;
+    use crate::local_server::test_support::{state_in, TestDir};
     use std::sync::Arc;
 
     async fn admin_state() -> SharedState {
-        let path = std::env::temp_dir().join(format!("motodesk_data_{}.db", Uuid::new_v4()));
-        let pool = db::init_pool(&path).await.unwrap();
+        let dir = TestDir::new("data");
+        let pool = db::init_pool(&dir.join("local.db")).await.unwrap();
         db::run_migrations(&pool).await.unwrap();
         db::ensure_device_id(&pool).await.unwrap();
         sqlx::query(
@@ -1168,14 +1168,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        Arc::new(LocalState::new(
-            pool,
-            std::env::temp_dir(),
-            "http://127.0.0.1:8080".into(),
-            None,
-            None,
-            "test-local-token".into(),
-        ))
+        Arc::new(state_in(pool, dir, None, None))
     }
 
     async fn employee_state() -> SharedState {

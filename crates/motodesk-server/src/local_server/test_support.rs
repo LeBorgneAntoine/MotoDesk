@@ -4,7 +4,10 @@
 //! an invoice, so the fixture fills in the mandatory mentions rather than
 //! leaving each test to discover that validation refuses an empty profile.
 
-use std::sync::Arc;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
 use serde_json::json;
@@ -13,6 +16,104 @@ use uuid::Uuid;
 use crate::local_server::db;
 use crate::local_server::fiscal::Register;
 use crate::local_server::state::{LocalState, SharedState};
+
+/// A `motodesk_<name>_<id>` folder in the system's temporary folder, removed with this value.
+/// A test that fails keeps its folder, to look at what it left.
+///
+/// Declare it before whatever opens files in it, so that it is dropped after. A state keeps its
+/// own (see [`state_in`]), since the server tasks that share a state outlive the test's variables.
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("motodesk_{name}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("test folder kept: {}", self.0.display());
+        } else if !remove_within(&self.0, Duration::from_millis(100)) {
+            // A connection on its way back to the pool is held by a task of the test's runtime,
+            // and stays open until that runtime is gone: try again when the tests are over.
+            remove_at_exit(self.0.clone());
+        }
+    }
+}
+
+/// Remove a folder, retrying while a file in it is open: SQLite closes the connections of a
+/// dropped pool on their own threads, a moment later, and Windows does not delete an open file.
+fn remove_within(dir: &Path, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) if Instant::now() >= until => return false,
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+static AT_EXIT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Remove `dir` as the test program ends. The test harness has no hook for that; the C runtime
+/// does, and runs it while the other threads can still close their files.
+fn remove_at_exit(dir: PathBuf) {
+    extern "C" {
+        fn atexit(run: extern "C" fn()) -> std::os::raw::c_int;
+    }
+    extern "C" fn remove_left_over() {
+        let Ok(dirs) = AT_EXIT.lock() else { return };
+        for dir in dirs.iter() {
+            remove_within(dir, Duration::from_secs(2));
+        }
+    }
+    static REGISTER: Once = Once::new();
+    // SAFETY: `atexit` is the C standard library's, and the function given does not unwind.
+    REGISTER.call_once(|| unsafe {
+        atexit(remove_left_over);
+    });
+    if let Ok(mut dirs) = AT_EXIT.lock() {
+        dirs.push(dir);
+    }
+}
+
+/// The state of a service whose files are in `dir`, which is removed with the state.
+pub fn state_in(
+    pool: sqlx::SqlitePool,
+    dir: TestDir,
+    mesh_secret: Option<String>,
+    company_id: Option<Uuid>,
+) -> LocalState {
+    let mut state = LocalState::new(
+        pool,
+        dir.to_path_buf(),
+        "http://127.0.0.1:8080".into(),
+        mesh_secret,
+        company_id,
+        "test-local-token".into(),
+    );
+    state.test_dir = Some(dir);
+    state
+}
 
 /// A database with a complete company profile and an empty journal.
 pub async fn shop() -> SharedState {
@@ -32,8 +133,7 @@ async fn shop_state() -> LocalState {
     // developer's real credential store.
     std::env::set_var("MOTODESK_FISCAL_NO_KEYCHAIN", "1");
 
-    let dir = std::env::temp_dir().join(format!("motodesk_test_{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("test");
     let pool = db::init_pool(&dir.join("local.db")).await.unwrap();
     db::run_migrations(&pool).await.unwrap();
     db::ensure_device_id(&pool).await.unwrap();
@@ -69,14 +169,7 @@ async fn shop_state() -> LocalState {
             .unwrap();
     }
 
-    LocalState::new(
-        pool,
-        dir,
-        "http://127.0.0.1:8080".into(),
-        None,
-        None,
-        "test-local-token".into(),
-    )
+    state_in(pool, dir, None, None)
 }
 
 /// A catalogue row the till can scan. Stock is a whole unit; services skip it.
@@ -250,5 +343,35 @@ impl crate::local_server::fiscal::keys::SigningKeychain for MemoryKeychain {
             }
             OnStore::Refuses => anyhow::bail!("pas de trousseau"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_folder_of_a_shop_goes_with_it() {
+        let state = shop().await;
+        let dir = state.data_dir.clone();
+        assert!(dir.join("local.db").is_file());
+        state.db.close().await;
+        drop(state);
+        assert!(!dir.exists(), "{} is left", dir.display());
+    }
+
+    #[test]
+    fn a_failed_test_keeps_its_folder() {
+        let (told, path) = std::sync::mpsc::channel();
+        let failed = std::thread::spawn(move || {
+            let dir = TestDir::new("kept");
+            told.send(dir.to_path_buf()).unwrap();
+            panic!("a test that fails, on purpose");
+        })
+        .join();
+        assert!(failed.is_err());
+        let dir = path.recv().unwrap();
+        assert!(dir.is_dir());
+        std::fs::remove_dir(dir).unwrap();
     }
 }

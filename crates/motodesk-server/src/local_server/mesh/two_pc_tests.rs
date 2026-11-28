@@ -10,7 +10,6 @@ use motodesk_core::sync::{ChangeLogEntry, OpKind};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::local_server::state::LocalState;
 use crate::local_server::{backup, db, fiscal};
 use crate::local_server::local_accounts;
 use crate::local_server::mesh::network_tests::serve;
@@ -19,7 +18,7 @@ use crate::local_server::routes::pos::{checkout, CheckoutBody, CheckoutPayment};
 use crate::local_server::routes::sales::{compute, LineInputBody};
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log::{self, field_meta_for_patch};
-use crate::local_server::test_support::{insert_product, shop};
+use crate::local_server::test_support::{insert_product, shop, state_in, TestDir};
 
 /// A has an administrator; B has joined and has caught up.
 pub(crate) async fn two_pcs() -> (SharedState, PeerInfo, SharedState) {
@@ -261,8 +260,7 @@ async fn a_restored_pc_does_not_reuse_invoice_numbers() {
     let (a, peer_a, b) = two_pcs().await;
     let oil = announced_product(&a, 10).await;
     sell(&a, oil, 1_000).await;
-    let dir = std::env::temp_dir().join(format!("motodesk_restored_{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new("restored");
     let copy = dir.join("backup.db");
     sqlx::query("VACUUM INTO $1").bind(copy.to_string_lossy().into_owned()).execute(&a.db).await.unwrap();
     sell(&a, oil, 1_000).await;
@@ -275,14 +273,9 @@ async fn a_restored_pc_does_not_reuse_invoice_numbers() {
     assert!(backup::apply_pending_restore(&dir).unwrap());
     let pool = db::init_pool(&dir.join("local.db")).await.unwrap();
     backup::finish_restore(&pool, &dir).await.unwrap();
-    let restored: SharedState = std::sync::Arc::new(LocalState::new(
-        pool,
-        dir.clone(),
-        a.cloud_url.clone(),
-        a.mesh_secret.read().await.clone(),
-        *a.company_id.read().await,
-        "test-local-token".into(),
-    ));
+    let mut state = state_in(pool, dir, a.mesh_secret.read().await.clone(), *a.company_id.read().await);
+    state.cloud_url = a.cloud_url.clone();
+    let restored: SharedState = std::sync::Arc::new(state);
     assert_ne!(restored.device_id().await.unwrap(), a.device_id().await.unwrap());
 
     let peer_b = serve(&b).await;
