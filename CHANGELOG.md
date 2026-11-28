@@ -27,6 +27,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Catalogue au complet : sur une facture, un devis ou un ordre de réparation, la liste « Article » propose tous les produits (et non plus les 500 ou 200 premiers) et se cherche par nom, référence ou marque, sans tenir compte des accents. L'inventaire et la caisse ne s'arrêtent plus à 500 et 2 000 produits ; la liste des ventes annonce les documents plus anciens et les affiche à la demande.
 - Les erreurs courantes sont dites en français (mot de passe incorrect, session expirée, droits insuffisants, élément introuvable, disque plein, fichier bloqué, base occupée) au lieu de messages en anglais ou techniques ; le détail reste dans les journaux.
 - Réseau local : les échanges entre postes sont désormais chiffrés (ils n'étaient que signés : clients, ventes et empreintes de mots de passe circulaient en clair). Tous les postes doivent être mis à jour ensemble.
 - Réseau local : seul un administrateur peut ajouter un poste au réseau (le compte de n'importe quel employé suffisait).

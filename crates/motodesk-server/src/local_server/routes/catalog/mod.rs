@@ -539,7 +539,8 @@ async fn products_list(
             " AND p.low_stock_threshold IS NOT NULL AND p.stock_milli <= p.low_stock_threshold * 1000",
         );
     }
-    sql.push_str(" ORDER BY COALESCE(c.position, 99999) ASC, p.name ASC");
+    // The id settles ties (variants often share a name): pages must not overlap or skip.
+    sql.push_str(" ORDER BY COALESCE(c.position, 99999) ASC, p.name ASC, p.id ASC");
 
     idx += 1;
     sql.push_str(&format!(" LIMIT ${idx}"));

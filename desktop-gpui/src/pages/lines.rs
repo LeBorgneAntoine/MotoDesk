@@ -70,6 +70,25 @@ pub struct Line {
     pub discount_bp: i64,
 }
 
+/// What a line's "Article" list offers: a free line, then the catalogue, each product with its
+/// reference, brand and (when its name does not say it) variant, so that a search finds it by
+/// any of them.
+fn product_options(products: &[ProductListItem]) -> Vec<SelectOption> {
+    let mut options = Vec::with_capacity(products.len() + 1);
+    options.push(SelectOption::new(NONE, "Ligne libre"));
+    options.extend(products.iter().map(|product| {
+        let variant = product.variant_label.as_deref().filter(|variant| !product.name.contains(variant));
+        let detail = [product.sku.as_deref(), product.brand.as_deref(), variant]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        SelectOption::new(product.id.clone(), product.name.clone()).detail(detail)
+    }));
+    options
+}
+
 /// A line as text: what "has anything changed?" compares.
 pub type LineSnapshot = (Option<String>, String, String, String, Option<i64>, String, String);
 
@@ -158,6 +177,8 @@ pub struct LineEditor {
     lines: Vec<LineDraft>,
     next_uid: usize,
     products: Rc<Vec<ProductListItem>>,
+    /// The lines' "Article" lists, built once and shared: a catalogue runs to thousands.
+    options: Rc<Vec<SelectOption>>,
     default_vat_bp: i64,
     /// The workshop's hourly rate, HT: the price of a service that has none of its own.
     labour_rate_ht_cents: Option<i64>,
@@ -173,7 +194,8 @@ impl LineEditor {
         window: &mut Window,
         cx: &mut Context<H>,
     ) -> Self {
-        let mut editor = Self { lines: Vec::new(), next_uid: 1, products, default_vat_bp, labour_rate_ht_cents: None };
+        let options = Rc::new(product_options(&products));
+        let mut editor = Self { lines: Vec::new(), next_uid: 1, products, options, default_vat_bp, labour_rate_ht_cents: None };
         for line in stored {
             editor.push_line(Some(line), window, cx);
         }
@@ -194,8 +216,15 @@ impl LineEditor {
         self.next_uid += 1;
         let stored = stored.as_ref();
 
-        let mut product_options = vec![SelectOption::new(NONE, "Ligne libre")];
-        product_options.extend(self.products.iter().map(|p| SelectOption::new(p.id.clone(), p.name.clone())));
+        // A line keeps its product even when the catalogue no longer offers it (deleted, or not
+        // read): without an option of its own, saving the document would unlink it.
+        let mut options = self.options.clone();
+        if let Some(id) = stored.and_then(|line| line.product_id.as_deref())
+            && !options.iter().any(|option| option.value.as_ref() == id)
+        {
+            let name = stored.and_then(|line| line.label.clone()).unwrap_or_else(|| "Article hors catalogue".into());
+            Rc::make_mut(&mut options).push(SelectOption::new(id.to_string(), name));
+        }
         let vat_bp = stored.map(|line| line.vat_rate_bp).unwrap_or(self.default_vat_bp);
         let mut vat_options: Vec<SelectOption> =
             VAT_PRESETS.iter().map(|(label, bp)| SelectOption::new(bp.to_string(), *label)).collect();
@@ -211,8 +240,8 @@ impl LineEditor {
         let mut line = LineDraft {
             uid,
             id: stored.and_then(|line| line.id.clone()),
-            product: SelectModel::new(
-                product_options,
+            product: SelectModel::searchable(
+                options,
                 Some(stored.and_then(|line| line.product_id.as_deref()).unwrap_or(NONE)),
                 window,
                 cx,
@@ -337,7 +366,7 @@ impl LineEditor {
             row()
                 .gap(m.space_2)
                 // The column is too narrow to read a product's name: the list opens wider.
-                .child(flexible(1.4).child(Select::new(&line.product).menu_width(px(340.))))
+                .child(flexible(1.4).child(Select::new(&line.product).menu_width(px(420.))))
                 .child(flexible(1.8).child(Input::new(&line.label)))
                 .child(fixed(70.).child(Input::new(&line.quantity)))
                 .child(fixed(100.).child(Input::new(&line.unit_price)))
@@ -431,7 +460,25 @@ impl LineEditor {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would bring in GPUI's own `test` attribute in place of Rust's.
-    use super::{from_cents, from_scaled, percent, to_bp, to_cents, to_milli};
+    use motodesk_client::products::ProductListItem;
+
+    use super::{from_cents, from_scaled, percent, product_options, to_bp, to_cents, to_milli};
+
+    fn product(id: usize, name: &str, sku: Option<&str>, variant: Option<&str>) -> ProductListItem {
+        serde_json::from_value(serde_json::json!({ "id": id.to_string(), "name": name, "sku": sku, "variant_label": variant }))
+            .unwrap()
+    }
+
+    #[test]
+    fn every_product_is_offered_with_what_tells_it_apart() {
+        let mut catalogue: Vec<_> = (0..3_000).map(|n| product(n, &format!("Vis {n}"), None, None)).collect();
+        catalogue.push(product(3_000, "Casque", Some("CSQ-1"), Some("taille M")));
+        catalogue.push(product(3_001, "Gant — taille L", None, Some("taille L")));
+        let options = product_options(&catalogue);
+        assert_eq!(options.len(), 3_003, "the free line, and every product however many");
+        assert_eq!(options[3_001].detail.as_deref(), Some("CSQ-1 · taille M"));
+        assert_eq!(options[3_002].detail, None, "a variant its name already says is not repeated");
+    }
 
     #[test]
     fn what_is_typed_the_french_way_becomes_whole_numbers() {

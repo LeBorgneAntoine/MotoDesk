@@ -6,14 +6,14 @@ use std::rc::Rc;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::checkbox::Checkbox as KitCheckbox;
-use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
 use gpui_kit::component::select::{Select as KitSelect, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch as KitSwitch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, ElementId, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb, transparent_black,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, rgb, transparent_black,
 };
 
 use crate::components::icon::{Icon, IconName, IconSize};
@@ -402,12 +402,49 @@ impl RenderOnce for ColorField {
 pub struct SelectOption {
     pub value: SharedString,
     pub label: SharedString,
+    /// What tells two options apart (a reference, a brand): shown after the label, and searched.
+    pub detail: Option<SharedString>,
 }
 
 impl SelectOption {
     pub fn new(value: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self { value: value.into(), label: label.into() }
+        Self { value: value.into(), label: label.into(), detail: None }
     }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        let detail: SharedString = detail.into();
+        self.detail = (!detail.trim().is_empty()).then_some(detail);
+        self
+    }
+
+    /// Whether every word typed is somewhere in the label or the detail, in any order, whatever
+    /// the case and the accents: "etrier av" finds "Étrier de frein AVANT".
+    fn answers(&self, query: &str) -> bool {
+        let text = fold(&format!("{} {}", self.label, self.detail.as_deref().unwrap_or_default()));
+        fold(query).split_whitespace().all(|word| text.contains(word))
+    }
+}
+
+/// Lower case, without the accents French writes: what a search compares.
+fn fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'â' | 'ä' => folded.push('a'),
+            'é' | 'è' | 'ê' | 'ë' => folded.push('e'),
+            'î' | 'ï' => folded.push('i'),
+            'ô' | 'ö' => folded.push('o'),
+            'ù' | 'û' | 'ü' => folded.push('u'),
+            'ç' => folded.push('c'),
+            'ÿ' => folded.push('y'),
+            'œ' => folded.push_str("oe"),
+            'æ' => folded.push_str("ae"),
+            // An accent typed or imported as its own character.
+            '\u{300}'..='\u{36f}' => {}
+            other => folded.push(other),
+        }
+    }
+    folded
 }
 
 impl SearchableListItem for SelectOption {
@@ -420,19 +457,103 @@ impl SearchableListItem for SelectOption {
     fn value(&self) -> &Self::Value {
         &self.value
     }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.ui();
+        let (c, m) = (theme.colors, theme.m);
+        // One line, whatever there is to say: the rows of the list share one height.
+        row()
+            .w_full()
+            .min_w_0()
+            .gap(m.space_2)
+            .child(div().flex_1().min_w_0().one_line().child(self.label.clone()))
+            .when_some(self.detail.clone(), |this, detail| {
+                this.child(div().max_w(px(130.)).one_line().fs(m.fs_xs).text_color(c.text_muted).child(detail))
+            })
+    }
+}
+
+/// The options of one select: all of them, shared between the selects that offer the same ones,
+/// and which of them answer what is typed in its search box.
+struct SelectOptions {
+    all: Rc<Vec<SelectOption>>,
+    /// `None` while nothing is searched: every option, and no list of them to keep.
+    matched: Option<Vec<usize>>,
+}
+
+impl SelectOptions {
+    fn new(all: Rc<Vec<SelectOption>>) -> Self {
+        Self { all, matched: None }
+    }
+
+    fn search(&mut self, query: &str) {
+        self.matched = (!query.trim().is_empty())
+            .then(|| self.all.iter().enumerate().filter(|(_, option)| option.answers(query)).map(|(ix, _)| ix).collect());
+    }
+
+    fn count(&self) -> usize {
+        self.matched.as_ref().map_or(self.all.len(), Vec::len)
+    }
+
+    fn shown(&self, row: usize) -> Option<&SelectOption> {
+        let ix = match &self.matched {
+            Some(matched) => *matched.get(row)?,
+            None => row,
+        };
+        self.all.get(ix)
+    }
+}
+
+impl SearchableListDelegate for SelectOptions {
+    type Item = SelectOption;
+
+    fn items_count(&self, _: usize) -> usize {
+        self.count()
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&SelectOption> {
+        self.shown(ix.row)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        SelectOption: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        (0..self.count())
+            .find(|row| self.shown(*row).is_some_and(|option| SearchableListItem::value(option) == value))
+            .map(IndexPath::new)
+    }
+
+    fn perform_search(&mut self, query: &str, _: &mut Window, _: &mut App) -> Task<()> {
+        self.search(query);
+        Task::ready(())
+    }
 }
 
 /// The choice of one [`Select`], owned by the view that reads it. Clones share the choice.
 #[derive(Clone)]
 pub struct SelectModel {
-    state: Entity<SelectState<Vec<SelectOption>>>,
+    state: Entity<SelectState<SelectOptions>>,
+    searchable: bool,
 }
 
 impl SelectModel {
     /// `selected` is the value to start on, when it is one of the options.
     pub fn new(options: Vec<SelectOption>, selected: Option<&str>, window: &mut Window, cx: &mut App) -> Self {
+        Self::build(Rc::new(options), selected, false, window, cx)
+    }
+
+    /// Too many options to scroll through (a catalogue): the list that opens has a search box.
+    /// The options are shared, so that several selects can offer the same thousands.
+    pub fn searchable(options: Rc<Vec<SelectOption>>, selected: Option<&str>, window: &mut Window, cx: &mut App) -> Self {
+        Self::build(options, selected, true, window, cx)
+    }
+
+    fn build(options: Rc<Vec<SelectOption>>, selected: Option<&str>, searchable: bool, window: &mut Window, cx: &mut App) -> Self {
         let index = selected.and_then(|value| options.iter().position(|o| o.value.as_ref() == value)).map(IndexPath::new);
-        Self { state: cx.new(|cx| SelectState::new(options, index, window, cx)) }
+        let state = cx.new(|cx| SelectState::new(SelectOptions::new(options), index, window, cx).searchable(searchable));
+        Self { state, searchable }
     }
 
     /// The chosen value, or `None` when nothing is chosen yet.
@@ -452,7 +573,7 @@ impl SelectModel {
         cx: &mut Context<V>,
         handler: impl Fn(&mut V, Option<String>, &mut Window, &mut Context<V>) + 'static,
     ) -> Subscription {
-        cx.subscribe_in(&self.state, window, move |view, _, event: &SelectEvent<Vec<SelectOption>>, window, cx| {
+        cx.subscribe_in(&self.state, window, move |view, _, event: &SelectEvent<SelectOptions>, window, cx| {
             let SelectEvent::Confirm(value) = event;
             handler(view, value.as_ref().map(|v| v.to_string()), window, cx)
         })
@@ -501,7 +622,8 @@ impl RenderOnce for Select {
             .h(m.control_h_lg)
             .disabled(self.disabled)
             .when_some(self.menu_width, |this, width| this.menu_width(width))
-            .when_some(self.placeholder, |this, text| this.placeholder(text));
+            .when_some(self.placeholder, |this, text| this.placeholder(text))
+            .when(self.model.searchable, |this| this.search_placeholder("Rechercher…"));
         div().w_full().text_size(m.fs_md).child(with_focus_mark(field, focused, c.border_focus))
     }
 }
@@ -644,5 +766,45 @@ impl RenderOnce for Tabs {
                     .when_some(on_change, |this, handler| this.on_click(move |_, window, cx| handler(&id, window, cx)))
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalogue() -> SelectOptions {
+        SelectOptions::new(Rc::new(vec![
+            SelectOption::new("-", "Ligne libre"),
+            SelectOption::new("p1", "Étrier de frein AVANT").detail("BR-100 · Brembo"),
+            SelectOption::new("p2", "Plaquettes de frein arrière").detail("EBC-12 · EBC"),
+        ]))
+    }
+
+    fn found(options: &mut SelectOptions, query: &str) -> Vec<String> {
+        options.search(query);
+        (0..options.count()).map(|row| options.shown(row).unwrap().value.to_string()).collect()
+    }
+
+    #[test]
+    fn a_search_finds_words_in_any_order_without_minding_case_or_accents() {
+        let mut options = catalogue();
+        assert_eq!(found(&mut options, "etrier avant"), ["p1"]);
+        assert_eq!(found(&mut options, "ARRIERE plaquettes"), ["p2"]);
+        assert_eq!(found(&mut options, "frein"), ["p1", "p2"]);
+        assert!(found(&mut options, "frein pneu").is_empty());
+        assert_eq!(found(&mut options, "  "), ["-", "p1", "p2"], "nothing typed: everything");
+    }
+
+    #[test]
+    fn a_search_reads_the_reference_and_the_brand() {
+        let mut options = catalogue();
+        assert_eq!(found(&mut options, "br-100"), ["p1"]);
+        assert_eq!(found(&mut options, "brembo"), ["p1"]);
+    }
+
+    #[test]
+    fn an_accent_written_as_its_own_character_is_ignored_too() {
+        assert_eq!(fold("E\u{301}trier Œil Ça"), "etrier oeil ca");
     }
 }

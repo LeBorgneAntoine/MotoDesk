@@ -241,7 +241,7 @@ impl Till {
             window,
             |client| async move {
                 let session = pos::session(&client).await?;
-                let products = products::list(&client, &products::ListQuery { limit: Some(2000), ..Default::default() }).await?;
+                let products = products::list_all(&client, &products::ListQuery::default()).await?;
                 // What follows is not worth refusing to open the till for.
                 let register_code = fiscal::register(&client).await.map(|register| register.code).unwrap_or_default();
                 let frequents = pos::frequents(&client).await.unwrap_or_default();

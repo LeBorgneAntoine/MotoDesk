@@ -21,8 +21,6 @@ use crate::format::{self, humanize_error};
 use crate::pages::lines::{LineEditor, LinesHost};
 use crate::router::Router;
 
-/// How many products the line editor's list holds.
-const PRODUCTS_LISTED: u32 = 200;
 /// How many customers a customer field offers at a time.
 const CLIENTS_OFFERED: u32 = 40;
 
@@ -150,7 +148,7 @@ impl AtelierPage {
         cx.api_in(
             window,
             |client| async move {
-                let catalogue = products::list(&client, &products::ListQuery { limit: Some(PRODUCTS_LISTED), ..Default::default() }).await;
+                let catalogue = products::list_all(&client, &products::ListQuery::default()).await;
                 let stored = settings::list(&client).await;
                 let team = employees::list(&client).await;
                 Ok::<_, ApiError>((catalogue.ok(), stored.ok(), team.ok()))

@@ -252,7 +252,8 @@ impl StockPage {
         };
         cx.notify();
         cx.api(
-            move |client| async move { products::list(&client, &query).await },
+            // The whole catalogue: the table draws only what is on screen, and the counts must be true.
+            move |client| async move { products::list_all(&client, &query).await },
             move |this, result, cx| {
                 if this.loads != this_load {
                     return;
