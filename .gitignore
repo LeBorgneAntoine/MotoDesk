@@ -6,6 +6,9 @@
 .env
 .env.*
 !.env.example
+# API keys kept beside the project for trying things out
+.secrets/
+.secret/
 
 # Editors and OS
 .vscode/
