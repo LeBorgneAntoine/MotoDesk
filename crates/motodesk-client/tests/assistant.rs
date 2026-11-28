@@ -57,11 +57,12 @@ async fn the_key_is_kept_on_this_pc_and_never_comes_back() {
     assistant::forget_key(&api).await.unwrap();
     assert!(!assistant::credentials(&api).await.unwrap().configured);
     assert!(!state.data_dir.join("openrouter.key").exists());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
 async fn nothing_is_asked_of_a_model_without_a_key_a_message_and_a_model() {
-    let (api, _) = shop().await;
+    let (api, state) = shop().await;
     let mut heard = Vec::new();
 
     let no_key = assistant::stream_chat(&api, &request("Bonjour", "openai/gpt-4.1"), |event| heard.push(event)).await.unwrap_err();
@@ -77,6 +78,7 @@ async fn nothing_is_asked_of_a_model_without_a_key_a_message_and_a_model() {
     // A refusal writes nothing: no event, and no conversation left behind.
     assert!(heard.is_empty());
     assert!(assistant::conversations(&api).await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
@@ -106,11 +108,12 @@ async fn conversations_are_listed_opened_and_deleted() {
     assert!(assistant::conversations(&api).await.unwrap().is_empty());
     assert!(assistant::conversation(&api, &id).await.unwrap_err().is_not_found());
     assert!(assistant::delete_conversation(&api, &id).await.unwrap_err().is_not_found());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
 async fn the_choice_of_what_may_be_sent_is_read_and_kept() {
-    let (api, _) = shop().await;
+    let (api, state) = shop().await;
     let never = assistant::access(&api).await.unwrap();
     assert_eq!((never.chosen(), never.level, never.enabled), (false, DataAccess::Off, true));
     assistant::store_key(&api, "sk-or-v1-abcdefghijkl").await.unwrap();
@@ -123,6 +126,7 @@ async fn the_choice_of_what_may_be_sent_is_read_and_kept() {
     // Stopping when nothing is being written is not an error.
     assistant::stop(&api, "no-such-conversation").await.unwrap();
     assert!(assistant::sent(&api, "no-such-message").await.unwrap_err().is_not_found());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 /// Answers like the service's chat route: an event stream, here cut at awkward places (in the
