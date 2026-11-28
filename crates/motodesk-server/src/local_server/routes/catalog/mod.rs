@@ -1065,7 +1065,7 @@ fn employee_can_write(key: &str) -> bool {
 
 /// `PUT /api/settings` — bulk upsert. The body is a flat `{ "key": <json>, ... }`
 /// object (same shape as the cloud) and we return the materialised list.
-async fn settings_put(
+pub(crate) async fn settings_put(
     State(state): State<SharedState>,
     Json(body): Json<Value>,
 ) -> LocalResult<Json<Vec<Value>>> {
@@ -1080,8 +1080,11 @@ async fn settings_put(
         }
         let before = fiscal_settings_before(&state, obj.keys().map(String::as_str)).await;
         let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut changed = std::collections::HashSet::new();
         for (k, v) in obj {
-            upsert_setting_tx(&mut tx, k, v, &now).await?;
+            if upsert_setting_tx(&mut tx, k, v, &now).await? {
+                changed.insert(k.as_str());
+            }
             out.push(json!({
                 "key": k,
                 "value": v.clone(),
@@ -1094,7 +1097,7 @@ async fn settings_put(
         }
         let device_id = state.device_id().await?;
         for item in &out {
-            if let Some(key) = item.get("key").and_then(|v| v.as_str()) {
+            if let Some(key) = item.get("key").and_then(|v| v.as_str()).filter(|k| changed.contains(k)) {
                 let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
                 let _ = crate::local_server::sync_log::append(
                     &state.db,
@@ -1130,7 +1133,7 @@ async fn settings_get(
 }
 
 /// `PUT /api/settings/:key` — body is `{ "value": <json> }` to match the cloud.
-async fn settings_put_key(
+pub(crate) async fn settings_put_key(
     State(state): State<SharedState>,
     Path(key): Path<String>,
     Json(body): Json<Value>,
@@ -1142,22 +1145,24 @@ async fn settings_put_key(
     let now = Utc::now().to_rfc3339();
     let before = fiscal_settings_before(&state, std::iter::once(key.as_str())).await;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    upsert_setting_tx(&mut tx, &key, &value, &now).await?;
+    let changed = upsert_setting_tx(&mut tx, &key, &value, &now).await?;
     tx.commit().await?;
     journal_fiscal_setting(&state, &key, before.get(key.as_str()), &value).await;
-    let device_id = state.device_id().await?;
-    let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
-    let _ = crate::local_server::sync_log::append(
-        &state.db,
-        device_id,
-        motodesk_core::entity::EntityType::AppSetting,
-        eid,
-        motodesk_core::sync::OpKind::Update,
-        json!({ "key": key, "value": value }),
-        None,
-    )
-    .await;
-    state.notify_sync();
+    if changed {
+        let device_id = state.device_id().await?;
+        let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
+        let _ = crate::local_server::sync_log::append(
+            &state.db,
+            device_id,
+            motodesk_core::entity::EntityType::AppSetting,
+            eid,
+            motodesk_core::sync::OpKind::Update,
+            json!({ "key": key, "value": value }),
+            None,
+        )
+        .await;
+        state.notify_sync();
+    }
     Ok(Json(json!({
         "key": key,
         "value": value,
@@ -1165,7 +1170,7 @@ async fn settings_put_key(
     })))
 }
 
-async fn settings_delete(
+pub(crate) async fn settings_delete(
     State(state): State<SharedState>,
     Path(key): Path<String>,
 ) -> LocalResult<StatusCode> {
@@ -1173,11 +1178,16 @@ async fn settings_delete(
         return Err(LocalError::Forbidden);
     }
     let now = Utc::now().to_rfc3339();
-    sqlx::query("UPDATE app_settings SET deleted_at = $2 WHERE key = $1")
+    let reset = sqlx::query("UPDATE app_settings SET deleted_at = $2 WHERE key = $1 AND deleted_at IS NULL")
         .bind(&key)
         .bind(&now)
         .execute(&state.db)
-        .await?;
+        .await?
+        .rows_affected();
+    // Nothing was reset here: there is nothing to tell the others.
+    if reset == 0 {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if let Ok(device_id) = state.device_id().await {
         let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
         let _ = crate::local_server::sync_log::append(
@@ -1204,16 +1214,19 @@ fn setting_row_to_json((key, value, updated_at): (String, String, String)) -> Va
     })
 }
 
+/// Whether anything changed. Saving the value already held leaves the row as it was: its
+/// `updated_at` is when the value was set, which is what decides between two PCs.
 async fn upsert_setting_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     key: &str,
     value: &Value,
     now: &str,
-) -> LocalResult<()> {
-    sqlx::query(
+) -> LocalResult<bool> {
+    let written = sqlx::query(
         r#"
         INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)
         ON CONFLICT(key) DO UPDATE SET value = $2, updated_at = $3, deleted_at = NULL
+        WHERE app_settings.value <> $2 OR app_settings.deleted_at IS NOT NULL
         "#,
     )
     .bind(key)
@@ -1221,7 +1234,7 @@ async fn upsert_setting_tx(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(written.rows_affected() > 0)
 }
 
 // ===========================================================================

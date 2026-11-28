@@ -5,10 +5,25 @@ use uuid::Uuid;
 
 use crate::local_server::error::LocalResult;
 
+/// What a change's row is found by. A setting is named, not numbered: its changes are filed
+/// under a UUID made from the name, which cannot be turned back into it, so the name is read
+/// from the payload.
+fn row_key(
+    entity_type: motodesk_core::entity::EntityType,
+    entity_id: Uuid,
+    payload: &serde_json::Value,
+) -> String {
+    match payload.get("key").and_then(|v| v.as_str()) {
+        Some(key) if entity_type == motodesk_core::entity::EntityType::AppSetting => key.to_string(),
+        _ => entity_id.to_string(),
+    }
+}
+
 pub(crate) async fn load_snapshot(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entity_type: motodesk_core::entity::EntityType,
     entity_id: Uuid,
+    change: &serde_json::Value,
 ) -> LocalResult<Option<motodesk_core::sync::EntitySnapshot>> {
     use motodesk_core::entity::EntityType;
     use motodesk_core::sync::{EntitySnapshot, FieldMetaMap};
@@ -38,7 +53,7 @@ pub(crate) async fn load_snapshot(
     // Include tombstones so a later update cannot resurrect a deleted row.
     let sql = format!("SELECT * FROM {table} WHERE {pk} = $1");
     let row = sqlx::query(&sql)
-        .bind(entity_id.to_string())
+        .bind(row_key(entity_type, entity_id, change))
         .fetch_optional(&mut **tx)
         .await?;
 
@@ -336,11 +351,7 @@ pub(crate) async fn persist_snapshot_with(
             .await?;
         }
         EntityType::AppSetting => {
-            let key = p
-                .get("key")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| pid.clone());
+            let key = row_key(snap.entity_type, snap.entity_id, p);
             let value = p
                 .get("value")
                 .map(|v| v.to_string())
@@ -921,6 +932,7 @@ pub(crate) async fn soft_delete_entity(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entity_type: motodesk_core::entity::EntityType,
     entity_id: Uuid,
+    change: &serde_json::Value,
     at: chrono::DateTime<chrono::Utc>,
 ) -> LocalResult<()> {
     use motodesk_core::entity::EntityType;
@@ -929,7 +941,19 @@ pub(crate) async fn soft_delete_entity(
         EntityType::Vehicle => ("vehicles", "id"),
         EntityType::Category => ("categories", "id"),
         EntityType::Product => ("products", "id"),
-        EntityType::AppSetting => ("app_settings", "key"),
+        // A reset is recorded even for a setting this PC never held: the name is all there is
+        // to it, and an older value arriving afterwards then finds it already reset.
+        EntityType::AppSetting => {
+            sqlx::query(
+                "INSERT INTO app_settings (key, value, updated_at, deleted_at) VALUES ($1, 'null', $2, $2)
+                 ON CONFLICT(key) DO UPDATE SET deleted_at = excluded.deleted_at",
+            )
+            .bind(row_key(entity_type, entity_id, change))
+            .bind(at.to_rfc3339())
+            .execute(&mut **tx)
+            .await?;
+            return Ok(());
+        }
         EntityType::DocTemplate => ("doc_templates", "id"),
         EntityType::User => ("users", "id"),
         EntityType::Sale => ("sales", "id"),
