@@ -1,6 +1,6 @@
 //! The SQL console: one statement at a time. A read is run by its preview; a write is only
-//! estimated, and runs after a confirmation. The service refuses changes to the structure
-//! and writes to the application's own tables.
+//! estimated, and runs after a confirmation. The service refuses changes to the structure,
+//! writes to the application's own tables and writes to what the PCs of the shop share.
 
 use std::rc::Rc;
 
@@ -98,7 +98,7 @@ impl SqlConsole {
         let console = cx.entity();
         Confirm::new(
             "Exécuter la requête ?",
-            "Cette action modifiera la base locale et pourra déclencher une synchronisation cloud. Continuer ?",
+            "Cette action modifiera la base de ce poste seulement. Continuer ?",
         )
         .confirm_label("Exécuter")
         .danger()
@@ -179,7 +179,7 @@ impl SqlConsole {
                             .fs(m.fs_sm)
                             .text_color(c.text_muted)
                             .child(Icon::new(IconName::Info).sm())
-                            .child("Structure non modifiable · tables système en lecture seule"),
+                            .child("Structure non modifiable · données partagées et tables système en lecture seule"),
                     )
                     .child(
                         row()

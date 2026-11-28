@@ -78,6 +78,37 @@ pub async fn append(
     })
 }
 
+/// Announce the deletion of a row inside the transaction that deletes it, so that neither
+/// can happen without the other.
+pub async fn append_delete(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: Uuid,
+    entity_type: EntityType,
+    entity_id: Uuid,
+) -> LocalResult<()> {
+    let payload = serde_json::json!({ "id": entity_id.to_string() });
+    let meta = stamps_for_payload(&payload, device_id, Utc::now());
+    let seq = db::next_seq(tx, device_id).await?;
+    sqlx::query(
+        r#"
+        INSERT INTO change_log (id, device_id, seq, entity_type, entity_id, op, payload, field_meta, created_at, synced_to_cloud, relayed)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0)
+        "#,
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(device_id.to_string())
+    .bind(seq)
+    .bind(entity_type.as_str())
+    .bind(entity_id.to_string())
+    .bind(OpKind::Delete.as_str())
+    .bind(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
+    .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
+    .bind(Utc::now().to_rfc3339())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// What this device last knew of a row, rebuilt from the changes it holds for it: the
 /// payloads of the latest few, oldest first, laid over one another.
 async fn announced_state(

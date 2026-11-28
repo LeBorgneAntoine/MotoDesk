@@ -988,18 +988,22 @@ async fn an_administrator_looks_into_a_table_runs_sql_and_empties_a_table() {
     assert_eq!(read.rows.as_ref().map(Vec::len), Some(3));
     assert_eq!(read.columns.as_deref(), Some(&["last_name".to_string()][..]));
 
+    // What the PCs share is read only here: a write would stay on this one.
+    let refused = data::preview_sql(&api, "UPDATE clients SET notes = 'x'").await.unwrap_err();
+    assert!(refused.message.contains("partagée entre les postes"), "{}", refused.message);
+
     // A write is only estimated, then run with the token of its preview.
-    let statement = "UPDATE clients SET notes = 'à rappeler' WHERE last_name = 'Martin'";
+    let statement = "UPDATE company_cache SET legal_name = 'Garage SARL' WHERE id = 1";
     let write = data::preview_sql(&api, statement).await.unwrap();
     assert!(!write.read_only);
     assert_eq!(write.rows_affected, Some(1));
-    let untouched = data::preview_table(&api, "clients", "martin", 10, 0).await.unwrap();
-    assert_ne!(data::cell_text(untouched.rows[0].get("notes")).as_deref(), Some("à rappeler"), "a preview writes nothing");
+    let untouched = data::preview_table(&api, "company_cache", "", 10, 0).await.unwrap();
+    assert_ne!(data::cell_text(untouched.rows[0].get("legal_name")).as_deref(), Some("Garage SARL"), "a preview writes nothing");
     let token = write.token_to_execute().expect("a write can be run").to_string();
     let done = data::execute_sql(&api, statement, &token).await.unwrap();
     assert_eq!(done.rows_affected, 1);
-    let changed = data::preview_table(&api, "clients", "martin", 10, 0).await.unwrap();
-    assert_eq!(data::cell_text(changed.rows[0].get("notes")).as_deref(), Some("à rappeler"));
+    let changed = data::preview_table(&api, "company_cache", "", 10, 0).await.unwrap();
+    assert_eq!(data::cell_text(changed.rows[0].get("legal_name")).as_deref(), Some("Garage SARL"));
 
     // Not without its token, and not another statement with it.
     assert!(data::execute_sql(&api, statement, "pas le bon").await.is_err());
