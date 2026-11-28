@@ -7,6 +7,7 @@
 //! the canvas can hold, with made-up data, and nothing is asked of anyone.
 
 mod canvas;
+mod export;
 mod sent;
 mod thread;
 
@@ -15,6 +16,7 @@ use std::rc::Rc;
 use chrono::Utc;
 use motodesk_client::assistant::{self, Access, Artifact, ArtifactBody, ChatEvent, ChatRequest, Conversation, ConversationSummary, DataAccess, Permission, Role, StepState};
 use motodesk_client::ApiResult;
+use motodesk_client::templates::print;
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
@@ -22,7 +24,9 @@ use motodesk_ui::*;
 use self::thread::{DATA_QUESTIONS, PLAIN_QUESTIONS, SUGGESTIONS, Step, Turn};
 use crate::assistant::AssistantState;
 use crate::auth::AuthStore;
-use crate::backend::ApiExt as _;
+use crate::backend::{ApiExt as _, SaveExt as _};
+use crate::pages::templates::sheet::Shop;
+use crate::printing;
 use crate::format::{date_time, humanize_error};
 use crate::router::{self, Router};
 
@@ -66,6 +70,8 @@ pub struct AssistantPage {
     search: TextModel,
     /// A page's figures are being read again.
     refreshing: bool,
+    /// A file is being made.
+    exporting: bool,
     /// The conversations the service keeps, the latest first. Empty without a key.
     recorded: Vec<ConversationSummary>,
     active: Option<Conversation>,
@@ -117,6 +123,7 @@ impl AssistantPage {
             view: canvas::View::default(),
             search,
             refreshing: false,
+            exporting: false,
             recorded: Vec::new(),
             active: None,
             turn: None,
@@ -432,8 +439,15 @@ impl AssistantPage {
 
     /// What clicks on a page do.
     fn handlers(cx: &mut Context<Self>) -> canvas::Handlers {
-        let (sorting, answering) = (cx.entity(), cx.entity());
+        let (sorting, answering, saving) = (cx.entity(), cx.entity(), cx.entity());
         canvas::Handlers {
+            spreadsheet: Rc::new(move |(source, columns, name): (String, Vec<String>, String), window, cx| {
+                saving.update(cx, |this, cx| this.save_spreadsheet(source, columns, name, window, cx))
+            }),
+            copy: Rc::new(|text: String, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                toast::success("Texte copié.", window, cx);
+            }),
             sort: Rc::new(move |(table, column): (String, usize), _, cx| {
                 sorting.update(cx, |this, cx| {
                     // The first click sorts upwards, the next turns it round, the third puts
@@ -456,8 +470,107 @@ impl AssistantPage {
         }
     }
 
+    /// Read the documents of the page shown that are not read yet.
+    fn read_documents(&mut self, cx: &mut Context<Self>) {
+        let Some(Artifact { body: ArtifactBody::Page(page), .. }) = self.active.as_ref().and_then(Conversation::active_artifact) else { return };
+        let mut wanted = Vec::new();
+        canvas::documents(&page.blocks, &mut wanted);
+        wanted.retain(|sale| !self.view.documents.contains_key(sale));
+        for sale in wanted {
+            self.view.documents.insert(sale.clone(), None);
+            let asked = sale.clone();
+            cx.api(
+                move |client| async move {
+                    let pages = print::preview(&client, &asked).await.map_err(|error| match error {
+                        print::PrintError::Service(error) => humanize_error(&error, "Ce document ne peut pas être affiché."),
+                        print::PrintError::NoTemplate(kind) => {
+                            format!("Aucun modèle de {} n'est défini. Créez-en un dans Modèles.", kind.label().to_lowercase())
+                        }
+                        print::PrintError::Draft => "Un brouillon n'a pas d'aperçu.".to_string(),
+                    })?;
+                    let shop = Shop::load(&client).await;
+                    Ok::<_, String>(
+                        pages
+                            .iter()
+                            .map(|page| canvas::Sheet { width: page.width as f32, height: page.height as f32, shapes: shop.shapes(page) })
+                            .collect::<Vec<_>>(),
+                    )
+                },
+                move |this, sheets, cx| {
+                    this.view.documents.insert(sale, Some(sheets));
+                    cx.notify();
+                },
+            );
+        }
+    }
+
+    /// Save one table of the page as a spreadsheet, every row of it.
+    fn save_spreadsheet(&mut self, source: String, columns: Vec<String>, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Artifact { id, body: ArtifactBody::Page(page), .. }) = self.active.as_ref().and_then(Conversation::active_artifact) else { return };
+        let Some(listed) = page.table(&source).cloned() else { return };
+        let id = id.clone();
+        cx.api_in(
+            window,
+            move |client| async move {
+                let table = if listed.row_count > listed.rows.len() as i64 { assistant::all_rows(&client, &id, &source).await? } else { listed };
+                Ok(export::sheet(&table, &columns))
+            },
+            move |this, answer: ApiResult<Vec<u8>>, window, cx| match answer {
+                Ok(bytes) => this.save(&format!("{name}.csv"), bytes, window, cx),
+                Err(error) => toast::error(humanize_error(&error, "Le fichier n'a pas pu être préparé."), window, cx),
+            },
+        );
+    }
+
+    fn save(&mut self, name: &str, bytes: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        // What a file name cannot hold.
+        let name: String = name.chars().map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '-' } else { c }).collect();
+        cx.save_file(window, &name, bytes, |_, outcome, window, cx| match outcome {
+            Ok(Some(path)) => toast::success(format!("Enregistré : {}", path.display()), window, cx),
+            Ok(None) => {}
+            Err(error) => toast::error(format!("Le fichier n'a pas pu être écrit : {error}"), window, cx),
+        });
+    }
+
+    /// The page on the canvas as a PDF: saved where the user says, or opened to be printed.
+    fn make_pdf(&mut self, print: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let Some(shown) = self.active.as_ref().and_then(Conversation::active_artifact).cloned() else { return };
+        if !matches!(shown.body, ArtifactBody::Page(_) | ArtifactBody::Markdown(_)) {
+            return;
+        }
+        self.exporting = true;
+        cx.notify();
+        let title = shown.title.clone();
+        cx.api_in(
+            window,
+            move |client| async move {
+                match &shown.body {
+                    ArtifactBody::Page(page) => export::page_pdf(&client, &shown.id, &shown.title, page).await,
+                    ArtifactBody::Markdown(text) => Ok(export::text_pdf(&client, &shown.title, text).await),
+                    _ => unreachable!("only pages and texts are made into files"),
+                }
+            },
+            move |this, answer: ApiResult<Vec<u8>>, window, cx| {
+                this.exporting = false;
+                match answer {
+                    Ok(bytes) if print => match printing::write(&title, &bytes) {
+                        Ok(path) => printing::open(&path, cx),
+                        Err(error) => toast::error(format!("Le PDF ne peut pas être écrit sur ce poste : {error}"), window, cx),
+                    },
+                    Ok(bytes) => this.save(&format!("{title}.pdf"), bytes, window, cx),
+                    Err(error) => toast::error(humanize_error(&error, "Le PDF n'a pas pu être préparé."), window, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
     /// Read the pictures of the page shown that are not read yet.
     fn read_pictures(&mut self, cx: &mut Context<Self>) {
+        self.read_documents(cx);
         let Some(Artifact { body: ArtifactBody::Page(page), .. }) = self.active.as_ref().and_then(Conversation::active_artifact) else { return };
         let mut wanted = Vec::new();
         canvas::pictures(&page.blocks, &mut wanted);
@@ -867,6 +980,20 @@ impl AssistantPage {
                     )
                 })
             })
+            .when(artifact.is_some_and(|shown| matches!(shown.body, ArtifactBody::Page(_) | ArtifactBody::Markdown(_))), |head| {
+                head.child(
+                    IconButton::new("assistant-pdf", IconName::FileDown)
+                        .title("Enregistrer en PDF")
+                        .disabled(self.exporting)
+                        .on_click(cx.listener(|this, _, window, cx| this.make_pdf(false, window, cx))),
+                )
+                .child(
+                    IconButton::new("assistant-print", IconName::Printer)
+                        .title("Imprimer (ouvre le PDF)")
+                        .disabled(self.exporting)
+                        .on_click(cx.listener(|this, _, window, cx| this.make_pdf(true, window, cx))),
+                )
+            })
             .child(
                 IconButton::new("assistant-wide", if self.wide { IconName::Minimize2 } else { IconName::Maximize2 })
                     .title(if self.wide { "Revoir la conversation" } else { "Canevas en pleine largeur" })
@@ -966,8 +1093,15 @@ fn artifact_icon(body: &ArtifactBody) -> IconName {
 }
 
 impl Render for AssistantPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = cx.ui().m;
         let c = cx.ui().colors;
+        // What the canvas has across, less its margins: the rail of the modules, the list of
+        // conversations and, unless the canvas is wide, the conversation come off the window.
+        let history = if AssistantState::global(cx).read(cx).prefs.rail_collapsed { m.sidebar_w_collapsed } else { px(240.) };
+        let chat = if self.wide { px(0.) } else { px(400.) };
+        let taken = m.sidebar_w_collapsed + history + chat + m.space_6 + m.space_6 + px(16.);
+        self.view.room = f32::from(window.viewport_size().width - taken);
         if self.configured.is_none() {
             return col().size_full().bg(c.bg_app).child(StateView::loading());
         }

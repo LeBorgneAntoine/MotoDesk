@@ -964,3 +964,29 @@ async fn a_page_with_every_block_is_laid_and_its_figures_read_again_without_a_mo
     assert_eq!(missing.status(), 404);
     desk.close();
 }
+
+#[tokio::test]
+async fn every_row_of_an_answer_can_be_taken_for_a_file() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+    model.will_answer(calling("query", payers()));
+    model.will_answer(calling("show_page", json!({ "title": "Payeurs", "blocks": [{ "type": "table", "source": "q1" }] })));
+    // A document of a source without documents is refused.
+    model.will_answer(calling("show_page", json!({ "title": "X", "blocks": [{ "type": "document", "source": "q1" }] })));
+    model.will_answer(saying(&["Voilà."]));
+    let events = desk.chat(None, "Les payeurs").await;
+    let id = events.iter().find(|e| e["type"] == "page").unwrap()["id"].as_str().unwrap().to_string();
+    let told = model.calls()[3].body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(told.contains("n'a pas de colonne de documents"), "{told}");
+
+    let asked = model.calls().len();
+    let get = |path: String| desk.call(reqwest::Method::GET, &path).send();
+    let table: Value = get(format!("/api/assistant/artifacts/{id}/sources/q1")).await.unwrap().json().await.unwrap();
+    assert_eq!(table["rows"][0][0]["label"], "Dupont Jean");
+    assert_eq!(table["row_count"], 2);
+    assert_eq!(model.calls().len(), asked);
+    assert_eq!(get(format!("/api/assistant/artifacts/{id}/sources/q9")).await.unwrap().status(), 404);
+    desk.close();
+}

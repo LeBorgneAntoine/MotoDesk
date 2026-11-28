@@ -18,6 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::local_server::assistant::access::{self, Access, DataAccess};
 use crate::local_server::assistant::agent::{self, AgentEvent, Run};
 use crate::local_server::assistant::mask::Vault;
+use crate::local_server::assistant::query::{self, Table};
 use crate::local_server::assistant::tools::{self, Page, Toolbox};
 use crate::local_server::assistant::{self, ArtifactRow, Conversation, ConversationSummary, Finished, Sent};
 use crate::local_server::auth_guard::AdminUser;
@@ -39,6 +40,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/assistant/messages/:id/sent", get(get_sent))
         .route("/api/assistant/conversations/:id/stop", post(stop_answer))
         .route("/api/assistant/artifacts/:id/refresh", post(refresh_page))
+        .route("/api/assistant/artifacts/:id/sources/:source", get(whole_source))
         .route("/api/assistant/conversations", get(list_conversations))
         .route(
             "/api/assistant/conversations/:id",
@@ -244,6 +246,22 @@ async fn get_sent(
         .await?
         .ok_or(LocalError::Unauthorized)?;
     Ok(Json(assistant::sent_for_message(&state.db, &id).await?))
+}
+
+/// Every row of one answer of a page, for a file or a printed report. Nothing leaves the PC.
+async fn whole_source(
+    State(state): State<SharedState>,
+    Path((id, source)): Path<(String, String)>,
+) -> LocalResult<Json<Table>> {
+    local_accounts::session_user(&state.db)
+        .await?
+        .ok_or(LocalError::Unauthorized)?;
+    let (_, page) = assistant::page(&state.db, &id).await?;
+    let source = page.sources.get(&source).ok_or(LocalError::NotFound)?;
+    let table = query::run_whole(&state.data_dir, &source.spec)
+        .await
+        .map_err(|refused| LocalError::BadRequest(refused.0))?;
+    Ok(Json(table))
 }
 
 /// Read a page's figures again from the shop's data. No model is asked anything, so nothing

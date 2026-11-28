@@ -92,7 +92,18 @@ pub async fn prepare(client: &Client, sale_id: &str) -> Result<PrintJob, PrintEr
     } else if !sale.is_sealed() {
         return Err(PrintError::Draft);
     }
+    job(client, sale).await
+}
 
+/// The document as it looks, to be read on screen: marked APERÇU, a draft included. Nothing is
+/// numbered and nothing is traced; printing stays on the sales screen.
+pub async fn preview(client: &Client, sale_id: &str) -> Result<Vec<render::PageDrawing>, PrintError> {
+    let sale = sales::get(client, sale_id).await?;
+    let job = job(client, sale).await?;
+    Ok(render::document(&job.layout, &job.data, &job.pictures, Some("APERÇU")))
+}
+
+async fn job(client: &Client, sale: Sale) -> Result<PrintJob, PrintError> {
     let kind = template_kind_for(&sale);
     let template = for_printing(client, kind).await?.ok_or(PrintError::NoTemplate(kind))?;
 

@@ -19,6 +19,8 @@ use super::catalog::{self, Dataset, Entity, Field, Kind, Personal};
 pub const DEFAULT_LIMIT: u32 = 200;
 pub const MAX_LIMIT: u32 = 1000;
 const MAX_COLUMNS: usize = 16;
+/// The most rows a file or a printed report holds.
+pub const EXPORT_LIMIT: u32 = 20_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -518,6 +520,26 @@ async fn read(connection: &mut SqliteConnection, statement: &Statement, selected
 /// Answer a question from the database of `data_dir`, on a connection that cannot write.
 pub async fn run(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
     let (statement, selected, dataset) = build(spec)?;
+    answer(data_dir, spec, statement, selected, dataset).await
+}
+
+/// The same question with every row it has, up to [`EXPORT_LIMIT`]: for a file or a sheet of
+/// paper. A question that asked for its first rows only (`limit`) still gets those.
+pub async fn run_whole(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
+    let (mut statement, selected, dataset) = build(spec)?;
+    if spec.limit.is_none() {
+        statement.limit = EXPORT_LIMIT;
+    }
+    answer(data_dir, spec, statement, selected, dataset).await
+}
+
+async fn answer(
+    data_dir: &Path,
+    spec: &QuerySpec,
+    statement: Statement,
+    selected: Vec<Selected>,
+    dataset: &'static Dataset,
+) -> Result<Table, Refused> {
     let unreadable = |error: String| {
         tracing::warn!(%error, dataset = dataset.name, "the assistant's query failed");
         refused("La base n'a pas pu répondre à cette question.")

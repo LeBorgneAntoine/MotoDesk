@@ -93,6 +93,12 @@ enum Wanted {
         question: String,
         choices: Vec<String>,
     },
+    /// An invoice, a quote or a credit note of the shop, as it looks.
+    Document {
+        source: String,
+        #[serde(default)]
+        row: usize,
+    },
     Columns {
         columns: Vec<Vec<Wanted>>,
     },
@@ -166,6 +172,8 @@ pub enum Block {
     /// `file`: a file of the shared folder, by identifier; without one, the shop's logo.
     Image { file: Option<String>, caption: Option<String> },
     Question { question: String, choices: Vec<String> },
+    /// `sale`: the document, by identifier; `name`: its number.
+    Document { sale: String, name: String },
     Columns { columns: Vec<Vec<Block>> },
 }
 
@@ -382,6 +390,7 @@ Blocs, chacun avec son `type` :\n\
 - links {items: [{label, target}]} : target = #/clients, #/sales, #/stock, #/atelier, #/billing… ou https://…\n\
 - image {logo: true} ou image {source: une question sur shared_files, row?, caption?}\n\
 - question {question, choices} : pour faire préciser une demande ambiguë, 2 à 6 réponses cliquables\n\
+- document {source: une question sur sales avec le champ reference, row?} : l'aperçu d'une facture, d'un devis ou d'un avoir\n\
 - columns {columns: [[blocs], [blocs]]} : côte à côte",
                 "parameters": {
                     "type": "object",
@@ -391,7 +400,7 @@ Blocs, chacun avec son `type` :\n\
                             "type": "object",
                             "properties": { "type": { "type": "string", "enum": [
                                 "heading", "text", "callout", "divider", "kpis", "table", "chart", "card",
-                                "timeline", "links", "image", "question", "columns"
+                                "timeline", "links", "image", "question", "document", "columns"
                             ] } },
                             "required": ["type"]
                         } }
@@ -573,6 +582,18 @@ impl Toolbox {
                 Block::Question {
                     question: self.vault.reveal(&question),
                     choices: choices.iter().map(|c| self.vault.reveal(c)).collect(),
+                }
+            }
+            Wanted::Document { source, row } => {
+                let table = &self.answered(&source)?.source.table;
+                let at = table
+                    .columns
+                    .iter()
+                    .position(|c| c.kind == "sale")
+                    .ok_or_else(|| format!("{source} n'a pas de colonne de documents (jeu sales, champ reference)."))?;
+                match table.rows.get(row).and_then(|cells| cells.get(at)) {
+                    Some(query::Cell::Record { id, label }) => Block::Document { sale: id.clone(), name: label.clone() },
+                    _ => return Err(format!("{source} n'a pas de document à la ligne {row}.")),
                 }
             }
             Wanted::Columns { columns } => {

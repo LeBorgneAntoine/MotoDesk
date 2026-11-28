@@ -97,11 +97,23 @@ question exécutée, pas par le modèle.
 | `links` | écrans de l'application, ou adresses web montrées avec leur site |
 | `image` | le logo, ou un fichier du dossier partagé |
 | `question` | des réponses cliquables, envoyées comme message |
+| `document` | l'aperçu d'une facture, d'un devis ou d'un avoir, avec les modèles d'impression |
 | `columns` | deux ou trois colonnes de blocs |
 
 Une page est gardée avec ses questions (`assistant_artifacts`, `kind = 'page'`). « Actualiser » les
 repose à la base et recalcule les indicateurs, sans interroger aucun modèle ; les textes de la page
 restent tels qu'ils ont été écrits.
+
+## Sorties
+
+| Sortie | Comment |
+| --- | --- |
+| PDF, impression | `motodesk_client::assistant::report` met la page sur des feuilles, écrites par le PDF de l'application ; toutes les lignes (20 000 au plus), en-têtes répétés, pages numérotées |
+| CSV | un tableau, toutes ses lignes, point-virgule et marque UTF-8 ; un texte qui commencerait une formule est désarmé |
+| Copier | le texte d'un bloc |
+
+L'aperçu d'un document ne numérote rien et n'écrit rien au journal : imprimer une facture se fait
+depuis l'écran Ventes, où l'impression est tracée. Ces sorties ne passent par aucun modèle.
 
 ## Règles dures
 

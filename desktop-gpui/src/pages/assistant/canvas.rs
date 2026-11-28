@@ -28,6 +28,25 @@ pub struct View {
     pub query: String,
     /// The pictures read so far, by file identifier ("" for the logo); `None`: unreadable.
     pub pictures: HashMap<String, Option<Arc<Image>>>,
+    /// The documents looked at, by sale: their sheets, or why they cannot be shown. `None`:
+    /// being read.
+    pub documents: HashMap<String, Option<Result<Vec<Sheet>, String>>>,
+    /// The room a document has across the canvas, as the window now is.
+    pub room: f32,
+}
+
+/// How wide a document is shown, whichever way its sheet is turned: what fits, within what stays
+/// readable.
+pub fn document_width(room: f32) -> f32 {
+    room.clamp(360.0, 760.0)
+}
+
+/// A sheet of a document: its size in millimetres, and what is drawn on it.
+#[derive(Clone)]
+pub struct Sheet {
+    pub width: f32,
+    pub height: f32,
+    pub shapes: Vec<PageShape>,
 }
 
 type Act<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
@@ -37,6 +56,9 @@ type Act<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 pub struct Handlers {
     pub sort: Act<(String, usize)>,
     pub answer: Act<String>,
+    /// Save a table as a spreadsheet: the answer, its columns shown, the name of the file.
+    pub spreadsheet: Act<(String, Vec<String>, String)>,
+    pub copy: Act<String>,
 }
 
 /// Open a screen of the app, with a panel on it for one record.
@@ -196,7 +218,8 @@ fn titled(title: Option<&str>, body: impl IntoElement, cx: &App) -> AnyElement {
 }
 
 impl Drawing<'_> {
-    fn table(&self, key: String, title: Option<&str>, columns: &[String], table: &Table, cx: &mut App) -> AnyElement {
+    fn table(&self, key: String, source: &str, title: Option<&str>, columns: &[String], table: &Table, cx: &mut App) -> AnyElement {
+        let id = key.clone();
         let theme = cx.ui();
         let (c, m) = (theme.colors, theme.m);
         let shown: Vec<usize> = columns.iter().filter_map(|name| table.column(name)).collect();
@@ -246,10 +269,18 @@ impl Drawing<'_> {
         if !self.view.query.trim().is_empty() {
             note = format!("{rows} trouvée(s) parmi les lignes affichées · {note}");
         }
+        let (save, source, names) = (self.handlers.spreadsheet.clone(), source.to_string(), columns.to_vec());
+        let named = title.map(str::to_string).unwrap_or_else(|| self.page.title.clone());
+        let csv = Button::new(SharedString::from(format!("{id}-csv")))
+            .link()
+            .small()
+            .icon(IconName::Download)
+            .label("CSV")
+            .on_click(move |_, window, cx| save((source.clone(), names.clone(), named.clone()), window, cx));
         col()
             .gap(m.space_1)
             .when_some(title, |this, title| this.child(Heading::new(title.to_string()).size(HeadingSize::Sm)))
-            .child(muted(table.description.clone(), cx))
+            .child(row().gap(m.space_2).items_end().child(muted(table.description.clone(), cx).flex_1().min_w_0()).child(csv))
             .child(framed.border_1().border_color(c.border))
             .child(muted(note, cx))
             .into_any_element()
@@ -305,6 +336,41 @@ impl Drawing<'_> {
         titled(title, col().children(entries), cx)
     }
 
+    /// A document as it looks, to be read: printing it stays on the sales screen, where the
+    /// print is traced.
+    fn document(&self, sale: &str, name: &str, key: &str, cx: &mut App) -> AnyElement {
+        let m = cx.ui().m;
+        let body: AnyElement = match self.view.documents.get(sale).and_then(Option::as_ref) {
+            None => Spinner::new().into_any_element(),
+            Some(Err(why)) => muted(why.clone(), cx).into_any_element(),
+            Some(Ok(sheets)) => col()
+                .gap(m.space_3)
+                .items_start()
+                .children(sheets.iter().enumerate().map(|(index, sheet)| {
+                    let id = ElementId::Name(format!("{key}-sheet-{index}").into());
+                    let scale = document_width(self.view.room) / sheet.width.max(1.0);
+                    PageView::new(id, sheet.width, sheet.height, scale).shapes(sheet.shapes.clone())
+                }))
+                .into_any_element(),
+        };
+        let target = opens("sale", sale);
+        col()
+            .gap(m.space_2)
+            .items_start()
+            .child(Heading::new(format!("{name} — aperçu")).size(HeadingSize::Sm))
+            .child(body)
+            .when_some(target, |this, target| {
+                this.child(
+                    Button::new(SharedString::from(format!("{key}-print")))
+                        .small()
+                        .icon(IconName::Printer)
+                        .label("Ouvrir dans Ventes pour imprimer")
+                        .on_click(move |_, _, cx| open(target.clone(), cx)),
+                )
+            })
+            .into_any_element()
+    }
+
     fn picture(&self, file: &Option<String>, caption: Option<&str>, cx: &mut App) -> AnyElement {
         let key = file.clone().unwrap_or_default();
         let body: AnyElement = match self.view.pictures.get(&key) {
@@ -321,7 +387,20 @@ impl Drawing<'_> {
         Some(match block {
             Block::Heading { text } => Heading::new(text.clone()).into_any_element(),
             Block::Text { markdown } => {
-                Prose::new(ElementId::Name(key.into()), markdown.clone()).ask_before_web().on_link(follow).into_any_element()
+                let (copy, text) = (self.handlers.copy.clone(), markdown.clone());
+                col()
+                    .gap(m.space_1)
+                    .items_start()
+                    .child(Prose::new(ElementId::Name(key.clone().into()), markdown.clone()).ask_before_web().on_link(follow))
+                    .child(
+                        Button::new(SharedString::from(format!("{key}-copy")))
+                            .link()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("Copier")
+                            .on_click(move |_, window, cx| copy(text.clone(), window, cx)),
+                    )
+                    .into_any_element()
             }
             Block::Callout { tone, text } => {
                 let alert = match tone {
@@ -345,7 +424,7 @@ impl Drawing<'_> {
                     div().flex_1().min_w(px(160.)).child(KpiTile::new(item.label.clone(), value))
                 }))
                 .into_any_element(),
-            Block::Table { source: name, title, columns } => self.table(key, title.as_deref(), columns, source(name)?, cx),
+            Block::Table { source: name, title, columns } => self.table(key, name, title.as_deref(), columns, source(name)?, cx),
             Block::Chart { style, source: name, title, label, value } => {
                 let table = source(name)?;
                 let kind = match style {
@@ -391,6 +470,7 @@ impl Drawing<'_> {
                     .collect();
                 col().gap(m.space_2).child(Heading::new(question.clone()).size(HeadingSize::Sm)).child(row_of(buttons, m.space_2)).into_any_element()
             }
+            Block::Document { sale, name } => self.document(sale, name, &key, cx),
             Block::Columns { columns } => row()
                 .gap(m.space_4)
                 .items_start()
@@ -457,6 +537,17 @@ pub fn pictures(blocks: &[Block], into: &mut Vec<String>) {
     }
 }
 
+/// The sales whose documents a page shows.
+pub fn documents(blocks: &[Block], into: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            Block::Document { sale, .. } => into.push(sale.clone()),
+            Block::Columns { columns } => columns.iter().for_each(|column| documents(column, into)),
+            _ => {}
+        }
+    }
+}
+
 /// Whether a page holds a table long enough to be searched.
 pub fn searchable(page: &Page) -> bool {
     page.sources.values().any(|source| source.table.rows.len() > ROWS_SHOWN_AT_ONCE)
@@ -467,7 +558,7 @@ mod tests {
     // Not `super::*`: it would bring in GPUI's own `test` attribute in place of Rust's.
     use motodesk_client::assistant::page::{Cell, Column, Table};
 
-    use super::{footnote, opens, ordered, points, site, written};
+    use super::{document_width, footnote, opens, ordered, points, site, written};
 
     fn column(name: &str, kind: &str) -> Column {
         Column { name: name.into(), label: name.to_uppercase(), kind: kind.into() }
@@ -529,6 +620,13 @@ mod tests {
         assert_eq!(ordered(&table, "9,00", None), [2], "as it is read, not as it is stored");
         let drawn = points(&table, "client", "total");
         assert_eq!(drawn.iter().map(|p| (p.label.to_string(), p.value)).collect::<Vec<_>>(), [("Martin".to_string(), 3.0), ("Petit".to_string(), 9.0)]);
+    }
+
+    #[test]
+    fn a_document_fits_the_room_it_has() {
+        assert_eq!(document_width(445.0), 445.0);
+        assert_eq!(document_width(100.0), 360.0);
+        assert_eq!(document_width(2000.0), 760.0);
     }
 
     #[test]

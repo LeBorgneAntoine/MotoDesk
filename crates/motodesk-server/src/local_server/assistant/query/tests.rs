@@ -241,6 +241,20 @@ async fn files_kept_to_administrators_do_not_exist_for_the_assistant() {
     assert_eq!(table.rows, [[who("f1", "f1.jpg")]]);
 }
 
+#[tokio::test]
+async fn a_file_gets_every_row_unless_the_question_asked_for_the_first_ones() {
+    let state = shop().await;
+    for i in 0..230 {
+        client(&state, &format!("c{i}"), "Ana", &format!("Nom{i:03}")).await;
+    }
+    let all = spec(json!({ "dataset": "clients", "columns": ["client"] }));
+    assert_eq!(run(&state.data_dir, &all).await.unwrap().rows.len(), 200);
+    let whole = run_whole(&state.data_dir, &all).await.unwrap();
+    assert_eq!((whole.rows.len(), whole.row_count), (230, 230));
+    let first = spec(json!({ "dataset": "clients", "columns": ["client"], "limit": 5 }));
+    assert_eq!(run_whole(&state.data_dir, &first).await.unwrap().rows.len(), 5);
+}
+
 #[test]
 fn money_reads_the_french_way() {
     assert_eq!(euros(0), "0,00 €");
