@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use motodesk_client::clients::{self, ClientInput, OdometerUnit, VehicleInput, VehicleType};
 use motodesk_client::local_account::{self, SetupPayload};
 use motodesk_client::products::{self, ProductInput, Unit};
+use motodesk_client::sales::{self, PaymentInput, SaleInput, SaleLineInput};
 use motodesk_client::{Client, Cloud, Local, TokenStore, recovery, settings};
 use motodesk_server::local_server::{self, local_auth};
 
@@ -88,6 +89,7 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
     }
 
     let mut made = 0;
+    let mut buyers = Vec::new();
     for i in 0..137usize {
         let (first, last) = (FIRST[i % FIRST.len()], LAST[(i * 7 + i / 5) % LAST.len()]);
         let created = clients::create(
@@ -125,6 +127,9 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
             .await?;
         }
         made += 1;
+        if i % 5 == 0 && i % 29 != 7 {
+            buyers.push(created.id.clone());
+        }
     }
 
     // Parc VN/VO: vehicles for sale, with their prices.
@@ -195,6 +200,37 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
                 is_active: true,
                 ..Default::default()
             },
+        )
+        .await?;
+    }
+
+    // Invoices, validated and paid today (a payment cannot be dated otherwise), so that the
+    // accounting screens and the assistant have figures to show. Some are paid in part.
+    for (i, client_id) in buyers.iter().enumerate() {
+        let price = 4_900 + ((i as i64 * 13_700) % 96_000);
+        let sale = sales::create(
+            &client,
+            &SaleInput {
+                client_id: Some(client_id.clone()),
+                lines: vec![SaleLineInput {
+                    label: Some(["Révision complète", "Kit chaîne posé", "Pneus avant et arrière", "Accessoires"][i % 4].into()),
+                    quantity_milli: 1_000,
+                    unit_price_ht_cents: price * 5 / 6,
+                    unit_price_ttc_cents: Some(price),
+                    vat_rate_bp: 2000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let sale = sales::validate(&client, &sale.id).await?;
+        let total = sale.total_ttc_cents.unwrap_or(price);
+        let amount = if i % 4 == 3 { total / 2 } else { total };
+        sales::add_payment(
+            &client,
+            &sale.id,
+            &PaymentInput { amount_cents: amount, method: ["card", "cash", "cheque", "transfer"][i % 4].into(), ..Default::default() },
         )
         .await?;
     }

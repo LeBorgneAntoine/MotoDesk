@@ -569,3 +569,273 @@ async fn the_connection_test_counts_the_models_or_says_the_key_is_refused() {
     assert_eq!(calls[1].authorization, format!("Bearer {REFUSED_KEY}"));
     desk.close();
 }
+
+// ---- the data tools ----------------------------------------------------------------------------
+
+/// A streamed call of a tool, its arguments cut in two, with what it cost.
+fn calling(name: &str, arguments: Value) -> Answer {
+    let arguments = arguments.to_string();
+    let half = (1..arguments.len()).find(|i| *i >= arguments.len() / 2 && arguments.is_char_boundary(*i)).unwrap();
+    let mut body = String::new();
+    for chunk in [
+        json!({ "choices": [{ "delta": { "tool_calls": [
+            { "index": 0, "id": format!("call-{name}"), "type": "function", "function": { "name": name, "arguments": &arguments[..half] } }
+        ] } }] }),
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": &arguments[half..] } }] } }] }),
+        json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+        json!({ "choices": [], "usage": { "cost": 0.001 } }),
+    ] {
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    Answer::Stream(vec![body.into_bytes()])
+}
+
+fn saying(texts: &[&str]) -> Answer {
+    Answer::Stream(vec![stream_of(texts).into_bytes()])
+}
+
+/// Two customers and what they paid in October 2026.
+async fn customers(desk: &Desk) {
+    for sql in [
+        "INSERT INTO clients (id, first_name, last_name, phone, created_at, updated_at)
+         VALUES ('c-dupont', 'Jean', 'Dupont', '06 11 22 33 44', '2026-01-05', '2026-01-05')",
+        "INSERT INTO clients (id, first_name, last_name, phone, created_at, updated_at)
+         VALUES ('c-martin', 'Léa', 'Martin', '06 55 66 77 88', '2026-01-05', '2026-01-05')",
+        "INSERT INTO payments (id, client_id, paid_at, amount_cents, method, created_at, updated_at)
+         VALUES ('p1', 'c-dupont', '2026-10-02T10:00:00+00:00', 124000, 'card', '2026-10-02', '2026-10-02')",
+        "INSERT INTO payments (id, client_id, paid_at, amount_cents, method, created_at, updated_at)
+         VALUES ('p2', 'c-martin', '2026-10-03T10:00:00+00:00', 45000, 'cash', '2026-10-03', '2026-10-03')",
+    ] {
+        sqlx::query(sql).execute(&desk.state.db).await.unwrap();
+    }
+}
+
+async fn allow(desk: &Desk, level: &str) {
+    let res = desk
+        .call(reqwest::Method::PUT, "/api/assistant/access")
+        .json(&json!({ "level": level }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.json::<Value>().await.unwrap()["level"], level);
+}
+
+fn payers() -> Value {
+    json!({
+        "dataset": "payments",
+        "where": [{ "field": "date", "op": "between", "value": ["2026-10-01", "2026-10-31"] }],
+        "group_by": ["client"],
+        "totals": [{ "fn": "sum", "field": "amount", "as": "total" }],
+        "having": [{ "field": "total", "op": "gt", "value": 300 }],
+        "sort": [{ "by": "total", "desc": true }],
+        "limit": null,
+    })
+}
+
+/// Nothing about a person is in what was sent to the model.
+fn holds_no_one(body: &Value) {
+    let sent = body.to_string();
+    for hidden in ["Dupont", "Martin", "Jean", "Léa", "06 11", "06 55", "c-dupont", "c-martin"] {
+        assert!(!sent.contains(hidden), "{hidden} was sent: {sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_the_shop_is_answered_with_a_page_and_no_name_leaves_the_pc() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+
+    model.will_answer(calling("query", payers()));
+    model.will_answer(calling(
+        "show_page",
+        json!({ "title": "Clients à plus de 300 €", "blocks": [
+            { "type": "kpis", "items": [
+                { "label": "Clients", "source": "q1", "stat": "rows" },
+                { "label": "Encaissé", "source": "q1", "stat": "total", "column": "total" },
+                { "label": "Moyenne", "source": "q1", "stat": "average", "column": "total" },
+            ] },
+            { "type": "text", "markdown": "En tête : [client 1]." },
+            { "type": "table", "source": "q1" },
+        ] }),
+    ));
+    model.will_answer(saying(&["Deux clients, dont [cli", "ent 1] en tête."]));
+
+    let events = desk.chat(None, "Qui a payé plus de 300 € en octobre ?").await;
+    assert_eq!(kinds(&events), ["start", "step", "step", "step", "page", "step", "delta", "delta", "done"]);
+    assert_eq!((events[1]["label"].as_str(), events[1]["state"].as_str()), (Some("Lecture : paiements"), Some("running")));
+    assert_eq!(events[2]["state"], "done");
+    assert_eq!(events[3]["label"], "Mise en page");
+    assert_eq!(deltas(&events).concat(), "Deux clients, dont Dupont Jean en tête.");
+    assert_eq!(events.last().unwrap()["cost_usd"], 0.002);
+
+    // The page holds the real values, and figures the app computed.
+    let page = &events[4]["page"];
+    assert_eq!(page["title"], "Clients à plus de 300 €");
+    let kpis: Vec<(&str, i64)> = page["blocks"][0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| (k["label"].as_str().unwrap(), k["value"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(kpis, [("Clients", 2), ("Encaissé", 169_000), ("Moyenne", 84_500)]);
+    assert_eq!(page["blocks"][1]["markdown"], "En tête : Dupont Jean.");
+    assert_eq!(
+        page["sources"]["q1"]["table"]["rows"],
+        json!([[{ "id": "c-dupont", "label": "Dupont Jean" }, 124000], [{ "id": "c-martin", "label": "Martin Léa" }, 45000]])
+    );
+
+    let calls = model.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].body["provider"], json!({ "data_collection": "deny" }));
+    let offered: Vec<&str> = calls[0].body["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert_eq!(offered, ["query", "show_page"]);
+    calls.iter().for_each(|call| holds_no_one(&call.body));
+
+    // The model was given the call it made, then its result.
+    let messages = calls[1].body["messages"].as_array().unwrap();
+    let (called, result) = (&messages[messages.len() - 2], &messages[messages.len() - 1]);
+    assert_eq!(called["tool_calls"][0]["function"]["name"], "query");
+    assert_eq!(result["role"], "tool");
+    assert_eq!(result["tool_call_id"], "call-query");
+    let result: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["source"], "q1");
+    assert_eq!(result["row_count"], 2);
+    assert_eq!(result["totals"]["total"], 1690.0);
+    assert_eq!(result["first_rows"], json!([["[client 1]", 1240.0], ["[client 2]", 450.0]]));
+
+    // Kept: the real values on screen, the placeholders for the model.
+    let id = events[0]["conversation_id"].as_str().unwrap();
+    let kept = desk.conversation(id).await;
+    assert_eq!(stored(&kept)[1], ("assistant", "Deux clients, dont Dupont Jean en tête."));
+    assert_eq!(kept["artifacts"].as_array().unwrap().len(), 1, "the page, and no copy of the answer");
+    assert_eq!(kept["artifacts"][0]["kind"], "page");
+
+    // A later message goes back with placeholders, and can ask about one of them.
+    model.will_answer(calling(
+        "query",
+        json!({ "dataset": "clients", "where": [{ "field": "client", "op": "eq", "value": "[client 2]" }], "columns": ["client", "phone"] }),
+    ));
+    model.will_answer(saying(&["Son numéro : [téléphone 1]."]));
+    let second = desk.chat(Some(id), "Le numéro du deuxième ?").await;
+    assert_eq!(deltas(&second).concat(), "Son numéro : 06 55 66 77 88.");
+    let calls = model.calls();
+    calls.iter().for_each(|call| holds_no_one(&call.body));
+    let history = calls[3].body["messages"][2]["content"].as_str().unwrap();
+    assert!(history.starts_with("Deux clients, dont [client 1] en tête.\n\n[Page affichée"), "{history}");
+    assert!(history.contains("\"dataset\":\"payments\""), "{history}");
+
+    // What was sent can be read back.
+    let answer = events[0]["assistant_message_id"].as_str().unwrap();
+    let sent: Value = desk
+        .call(reqwest::Method::GET, &format!("/api/assistant/messages/{answer}/sent"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent["cost_usd"], 0.002);
+    assert_eq!(sent["messages"].as_array().unwrap().len(), 6);
+    holds_no_one(&sent);
+    desk.close();
+}
+
+#[tokio::test]
+async fn without_an_accepted_access_the_model_is_offered_nothing() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+
+    // Even a model that asks anyway gets nothing.
+    model.will_answer(calling("query", payers()));
+    let events = desk.chat(None, "Qui a payé ?").await;
+    assert_eq!(kinds(&events), ["start", "done"]);
+    let calls = model.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body.get("tools"), None);
+    assert_eq!(calls[0].body["messages"][0]["content"], SYSTEM_PROMPT);
+    holds_no_one(&calls[0].body);
+    desk.close();
+}
+
+#[tokio::test]
+async fn full_access_sends_names_and_they_are_not_sent_again_once_withdrawn() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "full").await;
+
+    model.will_answer(calling("query", payers()));
+    model.will_answer(saying(&["Dupont Jean et Martin Léa."]));
+    let events = desk.chat(None, "Qui a payé plus de 300 € ?").await;
+    let id = events[0]["conversation_id"].as_str().unwrap();
+    assert!(model.calls()[1].body.to_string().contains("Dupont Jean"));
+
+    allow(&desk, "protected").await;
+    model.will_answer(saying(&["Bien."]));
+    desk.chat(Some(id), "Merci").await;
+    holds_no_one(&model.calls()[2].body);
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_question_that_cannot_be_answered_goes_back_to_the_model() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    allow(&desk, "protected").await;
+
+    model.will_answer(calling("query", json!({ "dataset": "local_accounts" })));
+    model.will_answer(calling("show_page", json!({ "title": "X", "blocks": [{ "type": "table", "source": "q1" }] })));
+    model.will_answer(saying(&["Je ne peux pas lire cela."]));
+    let events = desk.chat(None, "Les mots de passe ?").await;
+
+    let steps: Vec<&str> = events.iter().filter(|e| e["type"] == "step").map(|e| e["state"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["running", "failed", "running", "failed"]);
+    assert!(!kinds(&events).contains(&"page"));
+    let calls = model.calls();
+    let told = |call: usize| calls[call].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(told(1).contains("Jeu de données inconnu"), "{}", told(1));
+    assert!(told(2).contains("Source inconnue"), "{}", told(2));
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_model_that_never_stops_asking_is_stopped() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    allow(&desk, "protected").await;
+    for _ in 0..12 {
+        model.will_answer(calling("query", json!({ "dataset": "clients" })));
+    }
+    let events = desk.chat(None, "Encore").await;
+    assert_eq!(kinds(&events).last(), Some(&"done"));
+    assert_eq!(model.calls().len(), 8);
+    assert!(deltas(&events).concat().contains("trop d'étapes"));
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_second_message_waits_for_the_answer_still_being_made() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    model.will_answer(saying(&["Bonjour."]));
+    let first = desk.chat(None, "Un").await;
+    let id = first[0]["conversation_id"].as_str().unwrap().to_string();
+
+    // The listener of this answer leaves at once; the answer goes on being made.
+    let slow = stream_of(&["Deux ", "mots ", "lents."]);
+    let at: Vec<usize> = (1..6).map(|i| i * slow.len() / 6).collect();
+    model.will_answer(Answer::Stream(cut(&slow, &at)));
+    model.will_answer(saying(&["Fin."]));
+    drop(desk.post_chat(Some(&id), "Deux", MODEL).await);
+    desk.chat(Some(&id), "Trois").await;
+
+    let last = model.calls().last().unwrap().body["messages"].clone();
+    let said: Vec<&str> = last.as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).skip(1).collect();
+    assert_eq!(said, ["Un", "Bonjour.", "Deux", "Deux mots lents.", "Trois"]);
+    desk.close();
+}
