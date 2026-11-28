@@ -4,7 +4,7 @@
 use super::*;
 use crate::local_server::shared_folder::crypto::CHUNK_BYTES;
 use crate::local_server::shared_folder::{self as shared, Actor, FilePatch, FolderPatch};
-use crate::local_server::test_support::shop;
+use crate::local_server::test_support::{damage_shared_chunk, shop};
 
 const SECRET: &str = "the-network-secret-of-this-shop";
 
@@ -263,13 +263,11 @@ async fn a_chunk_damaged_at_the_other_pc_is_refused_and_the_file_never_shows() {
     let peer_a = serve(&a).await;
     let f = folder(&a, None, "Docs", "admins").await;
     let file = upload(&a, &f.id, "a.bin", &body(CHUNK_BYTES + 10)).await;
-    sqlx::query("UPDATE shared_file_chunks SET data = substr(data, 1, 40) || x'00' || substr(data, 42) WHERE idx = 1")
-        .execute(&a.db)
-        .await
-        .unwrap();
+    damage_shared_chunk(&a, 1).await;
 
     sync_with(&b, &peer_a).await.unwrap();
     assert!(matches!(shared::open_download(&b, &admin(), &file.id).await, Err(LocalError::NotFound)), "never listed");
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM shared_file_chunks WHERE idx = 0").await, 1, "the sound chunk was kept");
     assert_eq!(count(&b, "SELECT COUNT(*) FROM shared_file_chunks WHERE idx = 1").await, 0, "the damaged chunk was not kept");
 }
 
