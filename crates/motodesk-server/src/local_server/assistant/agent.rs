@@ -12,6 +12,8 @@ use crate::local_server::error::{LocalError, LocalResult};
 
 /// How many times in one answer the model may be asked again with the results of its tools.
 const MAX_ROUNDS: usize = 8;
+/// How many rounds in a row may bring nothing but refused calls: every round is paid for.
+const MAX_REFUSED_ROUNDS: usize = 3;
 const MAX_TOKENS: u32 = 8192;
 
 #[derive(Debug, Clone)]
@@ -235,6 +237,8 @@ async fn round(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResult<
 
 /// Make the answer. Steps, pages and text are told on `events` as they come.
 pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResult<()> {
+    let mut refused_rounds = 0;
+    let mut stopped = "L'assistant s'est arrêté après trop d'étapes : précisez la demande.";
     for number in 0..MAX_ROUNDS {
         let answered = round(run, events).await?;
         if answered.calls.is_empty() || !run.tools.offered() {
@@ -255,6 +259,7 @@ pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResul
         }
         run.messages.push(said);
 
+        let mut refused = 0;
         for (i, call) in answered.calls.iter().enumerate() {
             let id = format!("{number}-{i}");
             let label = tools::step_label(&call.name, &call.arguments);
@@ -262,6 +267,7 @@ pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResul
             let _ = events.send(step(StepState::Running)).await;
             let outcome = run.tools.run(&call.name, &call.arguments).await;
             let state = if outcome.reply.get("error").is_some() { StepState::Failed } else { StepState::Done };
+            refused += usize::from(state == StepState::Failed);
             if let Some(page) = outcome.page {
                 run.pages += 1;
                 let _ = events.send(AgentEvent::Page(Box::new(page), outcome.proposal.map(Box::new))).await;
@@ -273,8 +279,12 @@ pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResul
                 "content": outcome.reply.to_string(),
             }));
         }
+        refused_rounds = if refused == answered.calls.len() { refused_rounds + 1 } else { 0 };
+        if refused_rounds >= MAX_REFUSED_ROUNDS {
+            stopped = "Je n'arrive pas à lire les données pour répondre à cette demande. Reformulez-la, ou essayez un autre modèle dans les réglages.";
+            break;
+        }
     }
-    let stopped = "L'assistant s'est arrêté après trop d'étapes : précisez la demande.";
     let stopped = if run.written.is_empty() { stopped.to_string() } else { format!("\n\n{stopped}") };
     run.written.push_str(&stopped);
     say(run, stopped, events).await;

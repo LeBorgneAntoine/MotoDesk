@@ -267,6 +267,27 @@ async fn a_file_gets_every_row_unless_the_question_asked_for_the_first_ones() {
     assert_eq!(run_whole(&state.data_dir, &first).await.unwrap().rows.len(), 5);
 }
 
+#[tokio::test]
+async fn a_plain_count_is_answered_however_it_is_written() {
+    let state = paying_shop().await;
+    for totals in [
+        json!([{ "fn": "count", "name": "nombre" }]),
+        json!([{ "fn": "count", "as": "nombre" }]),
+        json!([{ "fn": "count" }]),
+        json!([{ "fn": "COUNT", "field": "*" }]),
+        json!([{ "fn": "count", "field": "id", "name": "" }]),
+    ] {
+        let table = run(&state.data_dir, &spec(json!({ "dataset": "clients", "totals": totals.clone() }))).await.unwrap();
+        assert_eq!(table.rows, [[Cell::Number(3)]], "{totals}");
+    }
+    // Two totals left unnamed do not take the same name.
+    let two = spec(json!({ "dataset": "payments", "totals": [{ "fn": "sum", "field": "amount" }, { "fn": "total", "field": "amount" }, { "fn": "avg", "field": "amount" }] }));
+    let table = run(&state.data_dir, &two).await.unwrap();
+    assert_eq!(table.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["total", "total_2", "moyenne"]);
+    let symbols = spec(json!({ "dataset": "payments", "columns": ["amount"], "where": [{ "field": "amount", "op": ">=", "value": 500 }] }));
+    assert_eq!(run(&state.data_dir, &symbols).await.unwrap().row_count, 2);
+}
+
 #[test]
 fn money_reads_the_french_way() {
     assert_eq!(euros(0), "0,00 €");

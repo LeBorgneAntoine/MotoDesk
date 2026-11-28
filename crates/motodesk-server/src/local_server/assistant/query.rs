@@ -58,16 +58,25 @@ pub struct Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
+    #[serde(alias = "=", alias = "==", alias = "equals")]
     Eq,
+    #[serde(alias = "!=", alias = "<>")]
     Ne,
+    #[serde(alias = ">")]
     Gt,
+    #[serde(alias = ">=", alias = "gte")]
     Ge,
+    #[serde(alias = "<")]
     Lt,
+    #[serde(alias = "<=", alias = "lte")]
     Le,
     Between,
+    #[serde(alias = "like")]
     Contains,
     In,
+    #[serde(alias = "is_empty")]
     Empty,
+    #[serde(alias = "is_not_empty")]
     NotEmpty,
 }
 
@@ -78,17 +87,28 @@ pub struct Total {
     pub function: Function,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
-    #[serde(rename = "as")]
+    /// The column's name in the answer; one is given when none is asked.
+    ///
+    /// Never call a parameter of a tool by a reserved word of a programming language: this one
+    /// was `as`, and a provider then rewrote the parameters' names (`dataset` came back as
+    /// `datas1et`), so that no question could be asked at all. `as` is still read, for the
+    /// pages kept before.
+    #[serde(default, alias = "as")]
     pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Function {
+    #[serde(alias = "COUNT")]
     Count,
+    #[serde(alias = "SUM", alias = "total")]
     Sum,
+    #[serde(alias = "avg", alias = "AVG", alias = "mean")]
     Average,
+    #[serde(alias = "MIN")]
     Min,
+    #[serde(alias = "MAX")]
     Max,
 }
 
@@ -340,7 +360,7 @@ fn total(dataset: &Dataset, total: &Total) -> Result<Selected, Refused> {
         && total.name.len() <= 40
         && total.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !name_ok {
-        return Err(refused("Le nom d'un total (`as`) s'écrit en lettres, chiffres et `_`."));
+        return Err(refused("Le nom d'un total (`name`) s'écrit en lettres, chiffres et `_`."));
     }
     let field = total.field.as_deref().map(|name| known(dataset, name)).transpose()?;
     let adds_up = matches!(total.function, Function::Sum) || (total.function == Function::Count && field.is_none());
@@ -367,6 +387,35 @@ fn total(dataset: &Dataset, total: &Total) -> Result<Selected, Refused> {
         kind,
         adds_up,
     })
+}
+
+/// The question as it will be run: every total named, and a count of « everything » counting rows.
+pub fn completed(spec: &QuerySpec) -> QuerySpec {
+    let mut spec = spec.clone();
+    let mut taken: Vec<String> = spec.totals.iter().map(|total| total.name.clone()).collect();
+    for total in &mut spec.totals {
+        if total.function == Function::Count && matches!(total.field.as_deref(), Some("" | "*" | "id")) {
+            total.field = None;
+        }
+        if total.name.is_empty() {
+            let base = match total.function {
+                Function::Count => "nombre",
+                Function::Sum => "total",
+                Function::Average => "moyenne",
+                Function::Min => "minimum",
+                Function::Max => "maximum",
+            };
+            let mut name = base.to_string();
+            let mut i = 2;
+            while taken.contains(&name) {
+                name = format!("{base}_{i}");
+                i += 1;
+            }
+            taken.push(name.clone());
+            total.name = name;
+        }
+    }
+    spec
 }
 
 fn build(spec: &QuerySpec) -> Result<(Statement, Vec<Selected>, &'static Dataset), Refused> {
@@ -523,6 +572,7 @@ async fn read(connection: &mut SqliteConnection, statement: &Statement, selected
 
 /// Answer a question from the database of `data_dir`, on a connection that cannot write.
 pub async fn run(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
+    let spec = &completed(spec);
     let (statement, selected, dataset) = build(spec)?;
     answer(data_dir, spec, statement, selected, dataset).await
 }
@@ -530,6 +580,7 @@ pub async fn run(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
 /// The same question with every row it has, up to [`EXPORT_LIMIT`]: for a file or a sheet of
 /// paper. A question that asked for its first rows only (`limit`) still gets those.
 pub async fn run_whole(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
+    let spec = &completed(spec);
     let (mut statement, selected, dataset) = build(spec)?;
     if spec.limit.is_none() {
         statement.limit = EXPORT_LIMIT;
