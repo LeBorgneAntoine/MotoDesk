@@ -156,6 +156,8 @@ struct Diagnostics {
     /// synced). Replaces the legacy pairing-code (`mesh_psk`) indicator.
     mesh_secret_set: bool,
     static_peers: Vec<String>,
+    /// What to type on another PC that cannot find this one.
+    addresses: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -249,5 +251,6 @@ async fn diagnostics(State(state): State<SharedState>) -> LocalResult<Json<Diagn
         cloud_url: cloud_url.unwrap_or_default(),
         mesh_secret_set: mesh_secret.map(|s| !s.is_empty()).unwrap_or(false),
         static_peers,
+        addresses: crate::local_server::mesh::lan_addresses(),
     }))
 }

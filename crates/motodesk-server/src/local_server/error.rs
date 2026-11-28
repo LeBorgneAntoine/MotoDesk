@@ -37,6 +37,10 @@ pub enum LocalError {
     #[error("Aucun poste du réseau local n'est joignable. Allumez un poste déjà connecté, sur le même réseau, puis réessayez : un nouveau poste doit d'abord rejoindre le réseau avec lui.")]
     NoNetwork,
 
+    /// The same, for a PC whose address was typed.
+    #[error("Aucun réseau à rejoindre à l'adresse {0}. Vérifiez l'adresse, que ce poste est allumé avec Motodesk ouvert et à la même version, et que le pare-feu Windows l'y autorise.")]
+    NoPeerAt(String),
+
     /// The password was right, but only an administrator may add a PC to the network.
     #[error("Seul un administrateur peut ajouter un poste au réseau : saisissez ici un compte administrateur. Les employés se connecteront ensuite.")]
     AdminRequiredToJoin,
@@ -100,7 +104,7 @@ impl LocalError {
             LocalError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             LocalError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             LocalError::NetworkExists(_) => (StatusCode::CONFLICT, "network_exists"),
-            LocalError::NoNetwork => (StatusCode::SERVICE_UNAVAILABLE, "no_network"),
+            LocalError::NoNetwork | LocalError::NoPeerAt(_) => (StatusCode::SERVICE_UNAVAILABLE, "no_network"),
             LocalError::AdminRequiredToJoin => (StatusCode::FORBIDDEN, "admin_required"),
             LocalError::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"),
             LocalError::WrongCompany(_) => (StatusCode::CONFLICT, "company_mismatch"),

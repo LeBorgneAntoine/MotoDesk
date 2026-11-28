@@ -35,6 +35,9 @@ tokio-stream = "0.1"
 # Listening sockets must not be inherited by a relaunched copy of the app (see local_server::bind_listener).
 socket2 = { version = "0.5", features = ["all"] }
 mdns-sd = "0.11"
+# This PC's own addresses, to be read out to another that cannot find it (already a dependency
+# of mdns-sd).
+if-addrs = "0.13"
 sqlparser = "0.51"
 hmac = "0.12"
 sha2 = "0.10"

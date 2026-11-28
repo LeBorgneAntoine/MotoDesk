@@ -470,6 +470,26 @@ pub async fn join_network(
     Err(refusals.into_error())
 }
 
+/// Join through the PC whose address was typed, for a network on which PCs do not find each
+/// other. The address is kept: without it this PC would lose the other one again, and exchange
+/// nothing with it.
+pub async fn join_at(
+    state: &SharedState,
+    username: &str,
+    password: &str,
+    address: &str,
+) -> LocalResult<serde_json::Value> {
+    let (host, port) = crate::local_server::mesh::parse_address(address)
+        .ok_or_else(|| LocalError::BadRequest("Adresse illisible : saisissez par exemple 192.168.1.42.".into()))?;
+    let peer = crate::local_server::mesh::peer_at(host, port);
+    let bundle = join_network(state, username, password, std::slice::from_ref(&peer)).await.map_err(|e| match e {
+        LocalError::NoNetwork => LocalError::NoPeerAt(address.to_string()),
+        other => other,
+    })?;
+    crate::local_server::mesh::remember_address(state, &peer).await;
+    Ok(bundle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

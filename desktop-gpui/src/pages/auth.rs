@@ -49,6 +49,9 @@ pub struct AuthPage {
     // Local sign-in.
     username: TextModel,
     local_password: TextModel,
+    // A PC joining a network on which it finds no one: the address of one of its PCs.
+    peer_address: TextModel,
+    address_shown: bool,
     // Local network creation.
     new_username: TextModel,
     new_local_password: TextModel,
@@ -106,6 +109,8 @@ impl AuthPage {
             new_confirm: secret(window, cx),
             username: line(window, cx),
             local_password: secret(window, cx),
+            peer_address: TextModel::builder().placeholder("192.168.1.42").build(window, cx),
+            address_shown: false,
             new_username: line(window, cx),
             new_local_password: secret(window, cx),
             new_local_confirm: secret(window, cx),
@@ -135,6 +140,7 @@ impl AuthPage {
             &page.new_confirm,
             &page.username,
             &page.local_password,
+            &page.peer_address,
             &page.new_username,
             &page.new_local_password,
             &page.new_local_confirm,
@@ -192,7 +198,8 @@ impl AuthPage {
                 if username.trim().is_empty() || password.is_empty() {
                     return self.fail("Saisissez l'identifiant et le mot de passe.", cx);
                 }
-                self.send(window, cx, move |client| flows::sign_in_local(client, username, password));
+                let address = if self.address_shown { self.peer_address.trimmed(cx) } else { None };
+                self.send(window, cx, move |client| flows::sign_in_local(client, username, password, address));
             }
             (AccessMode::Local, Way::Register) => {
                 let (username, password, confirm) =
@@ -259,6 +266,8 @@ impl AuthPage {
                 }
                 Err(error) => {
                     this.network_seen = error.code == "network_exists";
+                    // No PC answered: offer to say where one is.
+                    this.address_shown |= error.code == "no_network";
                     this.error = Some(
                         if error.code == "cloud_required" {
                             "Le serveur cloud n'est pas accessible. Vérifiez votre connexion internet et l'adresse du serveur (Réglages › Synchronisation).".to_string()
@@ -539,7 +548,23 @@ impl AuthPage {
                         cx,
                     ))
                 })
+                .when(joining && self.address_shown, |this| {
+                    this.child(
+                        FormField::new("Adresse d'un poste de l'atelier")
+                            .hint("Affichée sur ce poste dans Paramètres › Synchronisation. Laissez vide pour le chercher automatiquement.")
+                            .child(Input::new(&self.peer_address)),
+                    )
+                })
                 .child(self.submit_button(if joining { "Rejoindre le réseau" } else { "Se connecter" }, cx))
+                .when(joining && !self.address_shown, |this| {
+                    this.child(row().child(Button::new("to-address").link().small().label("Indiquer l'adresse d'un poste").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.address_shown = true;
+                            this.peer_address.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )))
+                })
                 .when(!joining, |this| {
                     this.child(row().child(
                         Button::new("to-recover").link().small().label("Mot de passe perdu ?").on_click(cx.listener(|this, _, window, cx| this.open_recover(window, cx))),

@@ -4658,6 +4658,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "if-addrs",
  "keyring",
  "mdns-sd",
  "motodesk-core",
