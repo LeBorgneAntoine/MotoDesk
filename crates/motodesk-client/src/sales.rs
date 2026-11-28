@@ -257,6 +257,28 @@ pub async fn list(api: &Api, query: &ListQuery) -> ApiResult<Vec<SaleListItem>> 
     api.get(format!("/api/sales{qs}")).await
 }
 
+/// The `wanted` most recent documents that match `query` (its `limit` and `offset` are not
+/// read), and whether there are older ones still.
+pub async fn list_newest(api: &Api, query: &ListQuery, wanted: usize) -> ApiResult<(Vec<SaleListItem>, bool)> {
+    // The most the service gives in one answer.
+    const BATCH: usize = 500;
+    let mut all = Vec::new();
+    // One more than wanted: its being there says the list goes on.
+    while all.len() <= wanted {
+        let limit = (wanted + 1 - all.len()).min(BATCH);
+        let batch = ListQuery { limit: Some(limit as u32), offset: Some(all.len() as u32), ..query.clone() };
+        let found = list(api, &batch).await?;
+        let last = found.len() < limit;
+        all.extend(found);
+        if last {
+            break;
+        }
+    }
+    let more = all.len() > wanted;
+    all.truncate(wanted);
+    Ok((all, more))
+}
+
 pub async fn get(api: &Api, id: &str) -> ApiResult<Sale> {
     api.get(format!("/api/sales/{id}")).await
 }

@@ -179,7 +179,7 @@ async fn list(
           AND ($3 IS NULL OR s.client_id = $3)
           AND ($4 IS NULL OR COALESCE(NULLIF(s.sale_date, ''), substr(s.locked_at, 1, 10), '') >= $4)
           AND ($5 IS NULL OR COALESCE(NULLIF(s.sale_date, ''), substr(s.locked_at, 1, 10), '') <= $5)
-        ORDER BY COALESCE(s.locked_at, s.updated_at) DESC
+        ORDER BY COALESCE(s.locked_at, s.updated_at) DESC, s.id
         LIMIT $6 OFFSET $7
         "#,
     )

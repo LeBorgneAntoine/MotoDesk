@@ -1259,3 +1259,41 @@ async fn a_business_without_vat_cannot_charge_it() {
     let note = sales::create_credit_note(&api, &earlier.id).await.unwrap();
     assert_eq!(note.total_ttc_cents, Some(-9_600));
 }
+
+/// A parts catalogue imported from a supplier is thousands of lines long: more than one answer of
+/// the service holds. Many share a name (variants), which is where pages could overlap or skip.
+#[tokio::test]
+async fn the_whole_catalogue_is_read_however_large() {
+    let api = client().await;
+    for n in 0..2_050 {
+        let name = if n % 2 == 0 { "Vis".to_string() } else { format!("Article {n:05}") };
+        products::create(&api, &ProductInput { name, sku: Some(format!("REF-{n:05}")), ..Default::default() }).await.unwrap();
+    }
+    assert_eq!(products::list(&api, &ListProducts::default()).await.unwrap().len(), 500, "one page");
+
+    let all = products::list_all(&api, &ListProducts::default()).await.unwrap();
+    let ids: std::collections::HashSet<&str> = all.iter().map(|product| product.id.as_str()).collect();
+    assert_eq!((all.len(), ids.len()), (2_050, 2_050), "every product, once");
+
+    let found = products::list_all(&api, &ListProducts { q: "REF-02049".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[tokio::test]
+async fn the_newest_documents_are_listed_and_older_ones_are_announced() {
+    let api = client().await;
+    for _ in 0..503 {
+        sales::create(&api, &SaleInput { status: DraftStatus::Draft, ..Default::default() }).await.unwrap();
+    }
+    let (first, more) = sales::list_newest(&api, &ListSales::default(), 100).await.unwrap();
+    assert_eq!((first.len(), more), (100, true));
+
+    // Past what one answer holds.
+    let (all, more) = sales::list_newest(&api, &ListSales::default(), 600).await.unwrap();
+    let ids: std::collections::HashSet<&str> = all.iter().map(|sale| sale.id.as_str()).collect();
+    assert_eq!((all.len(), ids.len(), more), (503, 503, false));
+
+    // Exactly as many as there are: nothing older to announce.
+    let (all, more) = sales::list_newest(&api, &ListSales::default(), 503).await.unwrap();
+    assert_eq!((all.len(), more), (503, false));
+}

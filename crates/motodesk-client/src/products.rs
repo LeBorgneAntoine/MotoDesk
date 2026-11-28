@@ -302,6 +302,25 @@ pub struct ListQuery {
     pub offset: Option<u32>,
 }
 
+/// Products asked for at a time by [`list_all`]: the most the service gives in one answer.
+const BATCH: u32 = 2000;
+
+/// Everything in the catalogue that matches `query`, however much there is (`limit` and `offset`
+/// are not read). What a screen offers to pick from, or counts, must not stop at the first page.
+pub async fn list_all(api: &Api, query: &ListQuery) -> ApiResult<Vec<ProductListItem>> {
+    let mut all = Vec::new();
+    loop {
+        let batch = ListQuery { limit: Some(BATCH), offset: Some(all.len() as u32), ..query.clone() };
+        let found = list(api, &batch).await?;
+        let last = found.len() < BATCH as usize;
+        all.extend(found);
+        if last {
+            return Ok(all);
+        }
+    }
+}
+
+/// One page of the catalogue: 500 products unless the query asks otherwise.
 pub async fn list(api: &Api, query: &ListQuery) -> ApiResult<Vec<ProductListItem>> {
     let mut params = Vec::new();
     let q = query.q.trim();

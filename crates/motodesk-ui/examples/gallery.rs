@@ -20,6 +20,7 @@ struct Gallery {
     colour: TextModel,
     message: TextModel,
     vehicle_type: SelectModel,
+    article: SelectModel,
     buyer: ComboModel,
     panels: Entity<PanelStack>,
     panel_note: TextModel,
@@ -94,6 +95,16 @@ impl Gallery {
                     SelectOption::new("electric", "Électrique"),
                 ],
                 Some("moto"),
+                window,
+                cx,
+            ),
+            article: SelectModel::searchable(
+                Rc::new(
+                    (1..=3000)
+                        .map(|n| SelectOption::new(n.to_string(), format!("Pièce détachée n° {n}")).detail(format!("REF-{n:05}")))
+                        .collect(),
+                ),
+                None,
                 window,
                 cx,
             ),
@@ -242,7 +253,8 @@ impl Gallery {
                             .child(div().w(px(240.)).child(Input::new(&self.password).reveal_toggle()))
                             .child(div().w(px(180.)).child(Input::new(&self.name).invalid(true)))
                             .child(div().w(px(180.)).child(Input::new(&self.name).disabled(true)))
-                            .child(div().w(px(180.)).child(Select::new(&self.vehicle_type))),
+                            .child(div().w(px(180.)).child(Select::new(&self.vehicle_type)))
+                            .child(div().w(px(180.)).child(Select::new(&self.article).menu_width(px(420.)).placeholder("Article"))),
                     )
                     .child(
                         row()

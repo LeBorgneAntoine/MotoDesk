@@ -31,7 +31,9 @@ use crate::router::Router;
 
 /// How long the list waits after the last keystroke before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
-/// How many customers and products the form's lists hold.
+/// How many documents the list shows at first, and how many more each "Afficher plus" adds.
+const SALES_SHOWN: usize = 100;
+/// How many recent customers the form keeps at hand (the others are searched for).
 const REFERENCE_ROWS: u32 = 500;
 /// How many customers the form's customer field offers at a time.
 const CLIENTS_OFFERED: u32 = 40;
@@ -125,6 +127,9 @@ fn payment_detail(payment: &Payment) -> String {
 
 pub struct SalesPage {
     items: Rc<Vec<SaleListItem>>,
+    /// How many documents are asked for, and whether older ones remain beyond them.
+    wanted: usize,
+    more: bool,
     loading: bool,
     error: Option<SharedString>,
     search: TextModel,
@@ -169,7 +174,7 @@ impl SalesPage {
                     this.search_changed(cx);
                 }
             }),
-            status.on_change(window, cx, |this, _, _, cx| this.load_list(cx)),
+            status.on_change(window, cx, |this, _, _, cx| this.filter_changed(cx)),
             cx.observe(&panels, |this, _, cx| this.panels_changed(cx)),
         ];
         // The panel to come back to: the document another screen sent here, or the one that
@@ -179,6 +184,8 @@ impl SalesPage {
 
         let mut page = Self {
             items: Rc::new(Vec::new()),
+            wanted: SALES_SHOWN,
+            more: false,
             loading: true,
             error: None,
             search,
@@ -223,18 +230,23 @@ impl SalesPage {
             status: self.status.value(cx).filter(|status| status != ALL).unwrap_or_default(),
             ..Default::default()
         };
+        let wanted = self.wanted;
         cx.notify();
         cx.api(
-            move |client| async move { sales::list(&client, &query).await },
+            move |client| async move { sales::list_newest(&client, &query, wanted).await },
             move |this, result, cx| {
                 if this.loads != this_load {
                     return;
                 }
                 this.loading = false;
                 match result {
-                    Ok(found) => this.items = Rc::new(found),
+                    Ok((found, more)) => {
+                        this.items = Rc::new(found);
+                        this.more = more;
+                    }
                     Err(error) => {
                         this.items = Rc::new(Vec::new());
+                        this.more = false;
                         this.error = Some(humanize_error(&error, "Impossible de charger les ventes.").into());
                     }
                 }
@@ -251,7 +263,7 @@ impl SalesPage {
             window,
             |client| async move {
                 let customers = clients::list(&client, &clients::ListQuery { limit: Some(REFERENCE_ROWS), ..Default::default() }).await;
-                let catalogue = products::list(&client, &products::ListQuery { limit: Some(REFERENCE_ROWS), ..Default::default() }).await;
+                let catalogue = products::list_all(&client, &products::ListQuery::default()).await;
                 let profile = fiscal::check_profile(&client).await;
                 let stored = settings::list(&client).await;
                 Ok::<_, ApiError>((customers.ok(), catalogue.ok(), profile.ok(), stored.ok()))
@@ -297,11 +309,22 @@ impl SalesPage {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let _ = this.update(cx, |this, cx| {
                 if this.searches == this_search {
-                    this.load_list(cx);
+                    this.filter_changed(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// Another search or another state: start again from the most recent.
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.wanted = SALES_SHOWN;
+        self.load_list(cx);
+    }
+
+    fn show_more(&mut self, cx: &mut Context<Self>) {
+        self.wanted += SALES_SHOWN;
+        self.load_list(cx);
     }
 
     // ---- the panel stack --------------------------------------------------------------------
@@ -1290,8 +1313,26 @@ impl Render for SalesPage {
             "Chargement…".to_string()
         } else {
             let searched = self.search.trimmed(cx).map(|term| format!(" · « {term} »")).unwrap_or_default();
-            format!("{shown} document{}{searched}", if shown > 1 { "s" } else { "" })
+            let recent = if self.more { " les plus récents" } else { "" };
+            format!("{shown} document{}{recent}{searched}", if shown > 1 { "s" } else { "" })
         };
+        let older = (self.more && !self.items.is_empty()).then(|| {
+            let m = cx.ui().m;
+            row()
+                .flex_none()
+                .justify_center()
+                .gap(m.space_4)
+                .py(m.space_2)
+                .hairline_top(c.border)
+                .child(div().text_color(c.text_muted).child("Des documents plus anciens ne sont pas affichés."))
+                .child(
+                    Button::new("sales-more")
+                        .small()
+                        .label("Afficher plus")
+                        .disabled(self.loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_more(cx))),
+                )
+        });
         let layers: Vec<PanelLayer> = self.panels.read(cx).layers().to_vec();
         let panels: Vec<Panel> = layers.iter().map(|layer| self.panel(layer, cx)).collect();
 
@@ -1316,6 +1357,7 @@ impl Render for SalesPage {
                     )),
             )
             .child(div().flex_1().min_h_0().child(self.list(cx)))
+            .children(older)
             .child(PanelHost::new(&self.panels).children(panels))
     }
 }
