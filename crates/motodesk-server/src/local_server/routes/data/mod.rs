@@ -1,5 +1,7 @@
 //! Admin-only local data manager: table browser, safe clear, SQL console.
 
+mod console_guard;
+
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -13,16 +15,19 @@ use chrono::Utc;
 use motodesk_core::entity::EntityType;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlparser::ast::{Query as SqlQuery, SetExpr, Statement};
+use sqlparser::ast::{
+    FromTable, ObjectName, Query as SqlQuery, SetExpr, Statement, TableFactor, TableWithJoins,
+};
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
-use sqlx::{Column, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Row, SqliteConnection, TypeInfo, ValueRef};
 use uuid::Uuid;
 
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log;
+use console_guard::Access;
 
 const MAX_PREVIEW_ROWS: i64 = 100;
 const MAX_SQL_ROWS: i64 = 500;
@@ -47,8 +52,9 @@ const BUSINESS_TABLES: &[&str] = &[
 const SYSTEM_TABLES: &[&str] = &["sync_state", "cached_session", "change_log"];
 
 /// Tables the SQL console may not even read: they hold key material and cloud
-/// credentials. Matched as whole words anywhere in the statement, so line
-/// breaks, comments, quoting or a CTE cannot hide the name.
+/// credentials. It may read every other table. Matched as whole words anywhere
+/// in the statement, so line breaks, comments, quoting or a CTE cannot hide the
+/// name; `console_guard` refuses them again when SQLite compiles the statement.
 const SECRET_TABLES: &[&str] =
     &["fiscal_key_fallback", "cached_session", "local_accounts", "network_recovery"];
 
@@ -119,8 +125,15 @@ fn announced_as(table: &str) -> Option<EntityType> {
     })
 }
 
-/// Columns whose values are never shown, in the table view or in query results.
+/// Columns whose values are never shown. The table view hides them in what it returns and leaves
+/// them out of its search; the SQL console finds them empty (`console_guard`).
 const MASKED_COLUMNS: &[&str] = &["tokens_json", "secret_key", "mesh_secret", "mesh_psk"];
+
+const MASK: &str = "••••••••";
+
+fn is_masked_column(name: &str) -> bool {
+    MASKED_COLUMNS.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
 
 /// Rows that belong to the fiscal record: sealed documents, their lines and their
 /// payments. Clearing a table skips them; the database also refuses to change
@@ -519,76 +532,54 @@ fn is_ddl(stmt: &Statement) -> bool {
     )
 }
 
-fn table_from_sql(sql: &str, stmt: &Statement) -> Option<String> {
-    let s = sql.trim();
-    let upper = s.to_uppercase();
+/// The table a write names. It explains a refusal before anything runs; what a statement really
+/// writes is settled by `console_guard`.
+fn written_table(stmt: &Statement) -> Option<String> {
+    fn of_name(name: &ObjectName) -> Option<String> {
+        match name.0.as_slice() {
+            [table] => Some(table.value.clone()),
+            _ => None,
+        }
+    }
+    fn of_table(from: &TableWithJoins) -> Option<String> {
+        match &from.relation {
+            TableFactor::Table { name, .. } => of_name(name),
+            _ => None,
+        }
+    }
     match stmt {
-        Statement::Insert { .. } if upper.contains("INTO") => extract_after_keyword(s, &["INTO"]),
-        Statement::Update { .. } if upper.starts_with("UPDATE ") => {
-            let tail = s[7..].trim_start();
-            let end = tail.to_uppercase().find(" SET ").unwrap_or(tail.len());
-            Some(
-                tail[..end]
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('`')
-                    .to_string(),
-            )
+        Statement::Insert(insert) => of_name(&insert.table_name),
+        Statement::Update { table, .. } => of_table(table),
+        Statement::Delete(delete) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            match from.as_slice() {
+                [table] => of_table(table),
+                _ => None,
+            }
         }
-        Statement::Delete { .. } if upper.starts_with("DELETE FROM ") => {
-            let tail = s[12..].trim_start();
-            let end = tail.to_uppercase().find(" WHERE ").unwrap_or(tail.len());
-            Some(
-                tail[..end]
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('`')
-                    .to_string(),
-            )
-        }
-        Statement::Query(_) if upper.starts_with("SELECT ") => extract_from_clause_table(s),
         _ => None,
     }
 }
 
-fn extract_after_keyword(sql: &str, keywords: &[&str]) -> Option<String> {
-    let upper = sql.to_uppercase();
-    for kw in keywords {
-        if let Some(pos) = upper.find(kw) {
-            let start = pos + kw.len();
-            let tail = sql[start..].trim_start();
-            let token: String = tail
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !token.is_empty() {
-                return Some(token);
-            }
-        }
-    }
-    None
+fn ensure_write_target(stmt: &Statement) -> LocalResult<()> {
+    let table = written_table(stmt)
+        .ok_or_else(|| LocalError::BadRequest("Impossible d'identifier la table cible.".into()))?;
+    ensure_table_allowed_for_write(&table)
 }
 
-fn extract_from_clause_table(sql: &str) -> Option<String> {
-    let upper = sql.to_uppercase();
-    let from_pos = upper.find(" FROM ")?;
-    let tail = sql[from_pos + 6..].trim_start();
-    let token: String = tail
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+/// Whether the console may write this table: one it manages, that is neither the system's, part of
+/// the fiscal record, nor shared between the PCs.
+fn console_may_write(table: &str) -> bool {
+    ALL_MANAGED_TABLES.contains(&table)
+        && ![SYSTEM_TABLES, NO_WRITE_TABLES, SHARED_TABLES]
+            .iter()
+            .any(|list| list.contains(&table))
 }
 
-fn ensure_table_allowed_for_write(table: &str, write: bool) -> LocalResult<()> {
-    validate_table_name(table)?;
-    if write && SYSTEM_TABLES.contains(&table) {
+fn ensure_table_allowed_for_write(table: &str) -> LocalResult<()> {
+    if !console_may_write(table) {
         return Err(LocalError::BadRequest(format!(
-            "La table système « {table} » est en lecture seule."
+            "La table « {table} » est en lecture seule dans la console."
         )));
     }
     Ok(())
@@ -635,14 +626,25 @@ async fn rows_to_json(
         let mut obj = serde_json::Map::new();
         for (i, name) in cols.iter().enumerate() {
             let mut value = cell_to_value(&row, i);
-            if MASKED_COLUMNS.contains(&name.to_ascii_lowercase().as_str()) && !value.is_null() {
-                value = Value::String("••••••••".into());
+            if is_masked_column(name) && !value.is_null() {
+                value = Value::String(MASK.into());
             }
             obj.insert(name.clone(), value);
         }
         out.push(Value::Object(obj));
     }
     Ok((cols, out))
+}
+
+/// The console finds a secret column empty: say it is hidden.
+fn mark_hidden(rows: &mut [Value]) {
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        for (name, value) in row.iter_mut() {
+            if is_masked_column(name) {
+                *value = Value::String(MASK.into());
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,7 +734,8 @@ async fn text_columns(state: &SharedState, table: &str) -> LocalResult<Vec<Strin
         "SELECT name FROM pragma_table_info('{table}') WHERE type IN ('TEXT','') OR type IS NULL"
     );
     let rows: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(&state.db).await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
+    // Searching a secret column would tell what it holds, a piece at a time.
+    Ok(rows.into_iter().map(|r| r.0).filter(|c| !is_masked_column(c)).collect())
 }
 
 async fn impact_clear(
@@ -896,12 +899,15 @@ async fn sql_preview(
     let started = Instant::now();
 
     if read_only {
-        if let Some(ref t) = table_from_sql(&body.sql, &stmt) {
-            validate_table_name(t)?;
-        }
         let limited_sql = ensure_select_limit(&body.sql);
-        let rows = sqlx::query(&limited_sql).fetch_all(&state.db).await?;
-        let (columns, json_rows) = rows_to_json(rows).await?;
+        let mut conn = console_guard::connect(&state.db, Access::Read, &body.sql).await?;
+        let rows = sqlx::query(&limited_sql)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(console_guard::refusal)?;
+        conn.close().await?;
+        let (columns, mut json_rows) = rows_to_json(rows).await?;
+        mark_hidden(&mut json_rows);
         let elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(Json(SqlPreviewResult {
             statement_type: label.to_string(),
@@ -916,23 +922,29 @@ async fn sql_preview(
         }));
     }
 
-    let table = table_from_sql(&body.sql, &stmt)
-        .ok_or_else(|| LocalError::BadRequest("Impossible d'identifier la table cible.".into()))?;
-    ensure_table_allowed_for_write(&table, true)?;
+    ensure_write_target(&stmt)?;
 
+    // Counting and sampling only read, whatever the statement they are made from.
+    let mut conn = console_guard::connect(&state.db, Access::Read, &body.sql).await?;
     let (rows_affected, sample_rows) = match &stmt {
         Statement::Delete { .. } => {
             let count_sql = delete_to_count_sql(&body.sql)?;
-            let (n,): (i64,) = sqlx::query_as(&count_sql).fetch_one(&state.db).await?;
+            let (n,): (i64,) = sqlx::query_as(&count_sql)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(console_guard::refusal)?;
             let sample_sql = format!("{} LIMIT 5", delete_to_select_sql(&body.sql)?);
-            let sample = fetch_sample(&state, &sample_sql).await?;
+            let sample = fetch_sample(&mut conn, &sample_sql).await?;
             (Some(n), Some(sample))
         }
         Statement::Update { .. } => {
             let count_sql = update_to_count_sql(&body.sql)?;
-            let (n,): (i64,) = sqlx::query_as(&count_sql).fetch_one(&state.db).await?;
+            let (n,): (i64,) = sqlx::query_as(&count_sql)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(console_guard::refusal)?;
             let sample_sql = format!("{} LIMIT 5", update_to_select_sql(&body.sql)?);
-            let sample = fetch_sample(&state, &sample_sql).await?;
+            let sample = fetch_sample(&mut conn, &sample_sql).await?;
             (Some(n), Some(sample))
         }
         Statement::Insert { .. } => (None, None),
@@ -985,12 +997,16 @@ async fn sql_execute(
         ));
     }
 
-    if let Some(t) = table_from_sql(&body.sql, &stmt) {
-        ensure_table_allowed_for_write(&t, true)?;
-    }
+    ensure_write_target(&stmt)?;
 
     let started = Instant::now();
-    let result = sqlx::query(&body.sql).execute(&state.db).await?;
+    let mut conn = console_guard::connect(&state.db, Access::Write, &body.sql).await?;
+    let result = sqlx::query(&body.sql)
+        .execute(&mut *conn)
+        .await
+        .map_err(console_guard::refusal)?;
+    // Not `close().await?`: the write is done, and nothing after it may report it as failed.
+    drop(conn);
     let rows_affected = result.rows_affected() as i64;
     let now = Utc::now().to_rfc3339();
     let _ = sqlx::query(
@@ -1022,9 +1038,13 @@ fn ensure_select_limit(sql: &str) -> String {
     format!("{sql} LIMIT {MAX_SQL_ROWS}")
 }
 
-async fn fetch_sample(state: &SharedState, sql: &str) -> LocalResult<Vec<Value>> {
-    let rows = sqlx::query(sql).fetch_all(&state.db).await?;
-    let (_, json_rows) = rows_to_json(rows).await?;
+async fn fetch_sample(conn: &mut SqliteConnection, sql: &str) -> LocalResult<Vec<Value>> {
+    let rows = sqlx::query(sql)
+        .fetch_all(conn)
+        .await
+        .map_err(console_guard::refusal)?;
+    let (_, mut json_rows) = rows_to_json(rows).await?;
+    mark_hidden(&mut json_rows);
     Ok(json_rows)
 }
 
@@ -1236,7 +1256,7 @@ mod tests {
 
     #[test]
     fn write_on_system_table_rejected() {
-        let err = ensure_table_allowed_for_write("change_log", true).unwrap_err();
+        let err = ensure_table_allowed_for_write("change_log").unwrap_err();
         assert!(matches!(err, LocalError::BadRequest(_)));
     }
 
@@ -1304,6 +1324,231 @@ mod tests {
         .await
         .unwrap();
         page
+    }
+
+    async fn run_preview(state: &SharedState, sql: &str) -> LocalResult<SqlPreviewResult> {
+        let admin = require_admin(state).await?;
+        let Json(result) =
+            sql_preview(State(state.clone()), admin, Json(SqlBody { sql: sql.into() })).await?;
+        Ok(result)
+    }
+
+    /// Preview, then execute with the token the preview gave.
+    async fn run_write(state: &SharedState, sql: &str) -> LocalResult<()> {
+        let preview = run_preview(state, sql).await?;
+        let Some(confirm_token) = preview.confirm_token else {
+            return Ok(());
+        };
+        let admin = require_admin(state).await?;
+        let body = SqlExecuteBody { sql: sql.into(), confirm_token };
+        let _ = sql_execute(State(state.clone()), admin, Json(body)).await?;
+        Ok(())
+    }
+
+    async fn count(state: &SharedState, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&state.db).await.unwrap()
+    }
+
+    const NETWORK_SECRET: &str = "S3CRET-MESH-VALUE";
+
+    async fn state_with_network_secrets() -> SharedState {
+        let state = admin_state().await;
+        sqlx::query("UPDATE sync_state SET mesh_secret = $1, mesh_psk = 'S3CRET-PSK-VALUE' WHERE id = 1")
+            .bind(NETWORK_SECRET)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        state
+    }
+
+    /// Neither as text nor as `hex()` of it.
+    fn shows_a_secret(answer: &impl Serialize) -> bool {
+        let text = serde_json::to_string(answer).unwrap();
+        text.contains("S3CRET") || text.contains("533343524554")
+    }
+
+    #[tokio::test]
+    async fn console_reads_any_table_but_the_secret_ones_however_the_sql_is_written() {
+        let state = admin_state().await;
+        let mut refused = Vec::new();
+        for sql in [
+            "SELECT * FROM fiscal_journal",
+            "select *\nfrom fiscal_journal",
+            "SELECT * FROM audit_log",
+            "SELECT *\nFROM audit_log",
+            "SELECT x.action FROM company_cache c, audit_log x",
+            "WITH q AS (SELECT * FROM audit_log) SELECT * FROM q",
+            "SELECT id FROM clients UNION SELECT id FROM audit_log",
+            "SELECT * FROM main.audit_log",
+            "SELECT * FROM sale_settlement",
+            "SELECT name FROM sqlite_master",
+            "SELECT value FROM json_each('[1,2]')",
+        ] {
+            if let Err(e) = run_preview(&state, sql).await {
+                refused.push(format!("{sql:?}: {e}"));
+            }
+        }
+        assert_eq!(refused, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_secret_column_cannot_be_read_under_another_name() {
+        let state = state_with_network_secrets().await;
+        let mut shown = Vec::new();
+        for sql in [
+            "SELECT * FROM sync_state",
+            "SELECT s.* FROM sync_state s",
+            "SELECT mesh_secret, mesh_psk FROM sync_state",
+            "SELECT mesh_secret AS m FROM sync_state",
+            "SELECT MESH_SECRET AS m FROM main.sync_state",
+            "SELECT mesh_psk || '' FROM sync_state",
+            "SELECT upper(mesh_secret) AS m, hex(mesh_psk) AS p FROM sync_state",
+            "SELECT (SELECT mesh_secret FROM sync_state) AS m",
+            "SELECT m FROM (SELECT mesh_secret AS m FROM sync_state)",
+            "WITH q(a) AS (SELECT mesh_secret FROM sync_state) SELECT a FROM q",
+            "SELECT 'a' AS m UNION SELECT mesh_secret FROM sync_state",
+            "SELECT mesh_secret AS m FROM (SELECT NULL AS mesh_secret) RIGHT JOIN sync_state USING (mesh_secret)",
+            "SELECT mesh_secret AS m FROM (SELECT NULL AS mesh_secret) FULL JOIN sync_state USING (mesh_secret)",
+            "SELECT * FROM (SELECT NULL AS mesh_secret) NATURAL RIGHT JOIN sync_state",
+            "SELECT * FROM (SELECT NULL AS mesh_secret) NATURAL FULL JOIN sync_state",
+            "SELECT m.mesh_secret AS a, mesh_psk AS b FROM \"sync_state\" AS m",
+        ] {
+            match run_preview(&state, sql).await {
+                Ok(answer) if shows_a_secret(&answer) => shown.push(sql),
+                Ok(_) => {}
+                Err(e) => panic!("{sql}: {e}"),
+            }
+        }
+        assert_eq!(shown, Vec::<&str>::new(), "these show a secret");
+
+        // Nor may a condition tell what it holds.
+        let mut told = Vec::new();
+        for sql in [
+            "SELECT id FROM sync_state WHERE mesh_secret LIKE 'S3%'",
+            "SELECT id FROM sync_state WHERE mesh_secret = 'S3CRET-MESH-VALUE'",
+            "SELECT id FROM sync_state JOIN (SELECT 'S3CRET-MESH-VALUE' AS mesh_secret) USING (mesh_secret)",
+            "SELECT id FROM sync_state NATURAL JOIN (SELECT 'S3CRET-MESH-VALUE' AS mesh_secret)",
+        ] {
+            let answer = run_preview(&state, sql).await;
+            if answer.is_ok_and(|a| a.rows.is_some_and(|rows| !rows.is_empty())) {
+                told.push(sql);
+            }
+        }
+        assert_eq!(told, Vec::<&str>::new(), "these answer about a secret");
+
+        // What empties the columns cannot be made permanent by the statement itself.
+        let commit = "/* /* */ COMMIT -- */ SELECT * FROM sync_state";
+        assert!(matches!(run_preview(&state, commit).await, Err(LocalError::BadRequest(_))));
+
+        // The column still reads as hidden under its own name, and the app still reads it.
+        let answer = run_preview(&state, "SELECT mesh_secret FROM sync_state").await.unwrap();
+        assert_eq!(answer.rows.unwrap(), vec![json!({ "mesh_secret": "••••••••" })]);
+        for _ in 0..20 {
+            let read = db::load_mesh_secret(&state.db).await.unwrap();
+            assert_eq!(read.as_deref(), Some(NETWORK_SECRET));
+        }
+        sqlx::query("UPDATE sync_state SET key_epoch = key_epoch + 1")
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    /// A secret column added to a table the console reads must be emptied for it too.
+    #[tokio::test]
+    async fn every_secret_column_the_console_can_reach_is_emptied_for_it() {
+        let state = admin_state().await;
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type IN ('table', 'view')",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        let mut reachable: Vec<(&str, &str)> = columns
+            .iter()
+            .filter(|(table, column)| !SECRET_TABLES.contains(&table.as_str()) && is_masked_column(column))
+            .map(|(table, column)| (table.as_str(), column.as_str()))
+            .collect();
+        reachable.sort_unstable();
+        let mut emptied: Vec<(&str, &str)> = console_guard::BLANKED_COLUMNS
+            .iter()
+            .map(|column| (console_guard::BLANKED_TABLE, *column))
+            .collect();
+        emptied.sort_unstable();
+        assert_eq!(reachable, emptied);
+
+        // And no view shows that table under a name of its own.
+        let views: i64 = count(
+            &state,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND sql LIKE '%sync_state%'",
+        )
+        .await;
+        assert_eq!(views, 0);
+    }
+
+    #[tokio::test]
+    async fn a_secret_cannot_be_copied_where_it_can_be_read() {
+        let state = state_with_network_secrets().await;
+        sqlx::query("INSERT OR REPLACE INTO company_cache (id, name) VALUES (1, 'Garage')")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE company_cache SET name = (SELECT mesh_secret FROM sync_state)",
+            "INSERT OR REPLACE INTO company_cache (id, legal_name) SELECT 1, mesh_secret FROM sync_state",
+        ] {
+            let _ = run_write(&state, sql).await;
+            let (name, legal): (Option<String>, Option<String>) =
+                sqlx::query_as("SELECT name, legal_name FROM company_cache WHERE id = 1")
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            assert!(!shows_a_secret(&(name, legal)), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_table_search_does_not_look_into_secret_columns() {
+        let state = state_with_network_secrets().await;
+        let found = preview(&state, "sync_state", Some("S3CRET"), None).await;
+        assert_eq!(found.total, 0);
+        let found = preview(&state, "sync_state", Some("c0000001"), None).await;
+        assert_eq!(found.total, 1, "other columns are still searched");
+    }
+
+    async fn state_with_an_import_issue() -> SharedState {
+        let state = admin_state().await;
+        sqlx::query(
+            "INSERT INTO import_issues (id, entity, code, severity, created_at) VALUES ('i1', 'client', 'x', 'warn', '2026-01-15')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn a_write_goes_only_to_the_table_the_console_may_write() {
+        let state = state_with_an_import_issue().await;
+        for sql in [
+            // The name in the comment is not the target.
+            "INSERT /* INTO company_cache */ INTO import_issues (id, entity, code, severity, created_at) VALUES ('i2', 'client', 'x', 'warn', '2026-01-15')",
+            // SQLite ends a comment at the first closing mark, the parser does not.
+            "/* /* */ DELETE FROM import_issues -- */ INSERT INTO company_cache (id) VALUES (1)",
+            "/* /* */ DELETE FROM import_issues -- */ SELECT 1",
+            "/* /* */ DROP TABLE import_issues -- */ SELECT 1",
+        ] {
+            let result = run_write(&state, sql).await;
+            assert!(matches!(result, Err(LocalError::BadRequest(_))), "{sql}: {result:?}");
+            assert_eq!(count(&state, "SELECT COUNT(*) FROM import_issues").await, 1, "{sql}");
+        }
+
+        // The one table it may write is still written.
+        run_write(&state, "INSERT INTO company_cache (id, name) VALUES (1, 'Garage')").await.unwrap();
+        run_write(&state, "UPDATE company_cache SET name = 'Garage Durand' WHERE id = 1").await.unwrap();
+        let named = "SELECT COUNT(*) FROM company_cache WHERE name = 'Garage Durand'";
+        assert_eq!(count(&state, named).await, 1);
+        run_write(&state, "DELETE FROM company_cache WHERE id = 1").await.unwrap();
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM company_cache").await, 0);
     }
 
     #[tokio::test]

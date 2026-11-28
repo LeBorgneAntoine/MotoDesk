@@ -4660,6 +4660,7 @@ dependencies = [
  "hmac",
  "if-addrs",
  "keyring",
+ "libsqlite3-sys",
  "mdns-sd",
  "motodesk-core",
  "motodesk-db",
