@@ -497,7 +497,10 @@ async fn a_model_that_says_nothing_is_reported_as_such() {
     model.will_answer(Answer::Stream(vec![stream_of(&[]).into_bytes()]));
 
     let events = desk.chat(None, "Bonjour").await;
-    assert_eq!(kinds(&events), ["start", "done"]);
+    // The sentence arrives on screen as it is kept: no empty bubble until the next opening.
+    assert_eq!(kinds(&events), ["start", "delta", "done"]);
+    assert_eq!(deltas(&events), ["Le modèle n'a rien renvoyé."]);
+    assert_eq!(model.calls().len(), 1, "nothing was read: nothing to ask again about");
     let kept = desk.conversation(events[0]["conversation_id"].as_str().unwrap()).await;
     assert_eq!(
         stored(&kept),
@@ -756,7 +759,7 @@ async fn without_an_accepted_access_the_model_is_offered_nothing() {
     // Even a model that asks anyway gets nothing.
     model.will_answer(calling("query", payers()));
     let events = desk.chat(None, "Qui a payé ?").await;
-    assert_eq!(kinds(&events), ["start", "done"]);
+    assert_eq!(kinds(&events), ["start", "delta", "done"]);
     let calls = model.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].body.get("tools"), None);
@@ -1246,5 +1249,79 @@ async fn a_model_whose_calls_are_all_refused_is_stopped_early() {
     assert_eq!(model.calls().len(), 3, "each try is paid for");
     assert!(deltas(&events).concat().contains("Je n'arrive pas à lire les données"));
     assert_eq!(kinds(&events).last(), Some(&"done"));
+    desk.close();
+}
+
+fn silence() -> Answer {
+    Answer::Stream(vec![stream_of(&[]).into_bytes()])
+}
+
+fn count_clients() -> Answer {
+    calling("query", json!({ "dataset": "clients", "totals": [{ "fn": "count", "name": "nombre" }] }))
+}
+
+#[tokio::test]
+async fn a_model_silent_after_reading_is_asked_once_more() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+    model.will_answer(count_clients());
+    model.will_answer(silence());
+    model.will_answer(saying(&["Deux clients."]));
+
+    let events = desk.chat(None, "Combien y a-t-il de clients ?").await;
+    assert_eq!(deltas(&events).concat(), "Deux clients.");
+    let calls = model.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].body["messages"], calls[2].body["messages"], "the same request again");
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_model_that_stays_silent_leaves_what_was_read_on_the_canvas() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+    model.will_answer(count_clients());
+    model.will_answer(silence());
+    model.will_answer(silence());
+
+    let events = desk.chat(None, "Combien y a-t-il de clients ?").await;
+    assert_eq!(model.calls().len(), 3, "asked again once, not more");
+    assert_eq!(kinds(&events), ["start", "step", "step", "page", "delta", "done"]);
+    assert_eq!(deltas(&events), ["Voici le résultat de la lecture des données."]);
+    let page = &events[3]["page"];
+    assert_eq!(page["title"], "Clients");
+    assert_eq!(page["blocks"][0]["items"][0]["label"], "Nombre");
+    assert_eq!(page["blocks"][0]["items"][0]["value"], 2);
+    let id = events[0]["conversation_id"].as_str().unwrap();
+    assert_eq!(stored(&desk.conversation(id).await)[1].1, "Voici le résultat de la lecture des données.");
+
+    // A list is laid as a table; its names are real on screen and not sent.
+    model.will_answer(calling("query", json!({ "dataset": "clients", "columns": ["client"] })));
+    model.will_answer(silence());
+    model.will_answer(silence());
+    let second = desk.chat(Some(id), "Lesquels ?").await;
+    let page = &second.iter().find(|e| e["type"] == "page").unwrap()["page"];
+    assert_eq!(page["blocks"][0]["type"], "table");
+    assert_eq!(page["sources"]["q1"]["table"]["rows"][0][0]["label"], "Dupont Jean");
+    model.calls().iter().for_each(|call| holds_no_one(&call.body));
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_page_laid_without_a_word_says_so_on_screen() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    allow(&desk, "protected").await;
+    model.will_answer(count_clients());
+    model.will_answer(calling("show_page", json!({ "title": "Clients", "blocks": [{ "type": "divider" }] })));
+    model.will_answer(silence());
+
+    let events = desk.chat(None, "Combien ?").await;
+    assert_eq!(model.calls().len(), 3, "the page answers: no retry");
+    assert_eq!(deltas(&events), ["Le résultat est affiché sur le canevas."]);
     desk.close();
 }

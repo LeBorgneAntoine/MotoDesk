@@ -806,6 +806,50 @@ impl Toolbox {
         })
     }
 
+    /// The last answer read, laid out by the application itself: for a model that read the data
+    /// and then said nothing.
+    pub fn result_page(&mut self) -> Option<Page> {
+        let answered = self.answers.last()?;
+        let (handle, source) = (answered.handle.clone(), answered.source.clone());
+        let table = &source.table;
+        let figures: Vec<Kpi> = if one_line(&source.spec) {
+            table
+                .columns
+                .iter()
+                .filter(|column| is_figure(&column.kind))
+                .take(6)
+                .filter_map(|column| {
+                    let (kind, value) = figure(&source, Stat::Total, Some(&column.name)).ok()?;
+                    Some(Kpi {
+                        label: column.label.clone(),
+                        kind,
+                        value,
+                        source: handle.clone(),
+                        stat: Stat::Total,
+                        column: Some(column.name.clone()),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let block = if figures.is_empty() {
+            let columns = table.columns.iter().map(|column| column.name.clone()).collect();
+            Block::Table { source: handle.clone(), title: None, columns }
+        } else {
+            Block::Kpis { items: figures }
+        };
+        let title = table.description.clone();
+        let asked = serde_json::to_string(&answered.asked).unwrap_or_default();
+        self.notes.push(format!("[Page affichée par l'application ; question : {asked}]"));
+        Some(Page {
+            title,
+            blocks: vec![block],
+            sources: [(handle, source)].into(),
+            refreshed_at: None,
+        })
+    }
+
     fn show_page(&mut self, arguments: Value) -> Outcome {
         let wanted: WantedPage = match serde_json::from_value(arguments) {
             Ok(page) => page,

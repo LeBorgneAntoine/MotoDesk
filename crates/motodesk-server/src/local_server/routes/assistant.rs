@@ -581,6 +581,9 @@ impl Answer {
                 } else {
                     "Le modèle n'a rien renvoyé."
                 };
+                // Said to whoever is listening too, not only kept: the answer on screen is made
+                // of what arrives.
+                let _ = tx.send(Ok(sse_event(&ClientEvent::Delta { text: nothing.to_string() }))).await;
                 (nothing.to_string(), nothing.to_string())
             }
         };
