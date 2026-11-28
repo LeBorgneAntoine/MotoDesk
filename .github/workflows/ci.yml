@@ -43,8 +43,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (interface)
         run: cargo clippy -p motodesk-ui -p motodesk-gpui --all-targets
+      # The server's tests create hundreds of databases in the temporary folder. By default that
+      # is on the runner's system disk, where a flush can take many seconds while the disk is
+      # being written to: a database then misses its ten seconds to open and a test fails for
+      # nothing. The runner's own temporary folder is on its work disk, which holds up.
       - name: Tests
         run: cargo test --workspace
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
       # The kit's gallery is the only place every component is built together.
       - name: UI kit gallery
         run: cargo build -p motodesk-ui --example gallery
