@@ -457,14 +457,15 @@ async fn evict_conflict(
 mod tests {
     use super::*;
     use crate::local_server::db;
+    use crate::local_server::test_support::TestDir;
     use serde_json::json;
 
-    async fn blank_device() -> SqlitePool {
-        let dir = std::env::temp_dir().join(format!("motodesk_boot_{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// The folder comes first: bound as `(_dir, pool)`, the database is dropped before it.
+    async fn blank_device() -> (TestDir, SqlitePool) {
+        let dir = TestDir::new("boot");
         let pool = db::init_pool(&dir.join("local.db")).await.unwrap();
         db::run_migrations(&pool).await.unwrap();
-        pool
+        (dir, pool)
     }
 
     /// What `/api/sync/export` returns for a small shop, as Postgres renders it.
@@ -604,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_device_gets_everything_the_cloud_holds() {
-        let pool = blank_device().await;
+        let (_dir, pool) = blank_device().await;
         let (data, ids) = export();
         let r = load(&pool, &data).await;
 
@@ -670,7 +671,7 @@ mod tests {
     /// Applying both would take 2 pieces off a second time.
     #[tokio::test]
     async fn movements_are_kept_without_moving_the_stock_again() {
-        let pool = blank_device().await;
+        let (_dir, pool) = blank_device().await;
         let (data, ids) = export();
         load(&pool, &data).await;
 
@@ -684,7 +685,7 @@ mod tests {
     /// already holds nor duplicates anything.
     #[tokio::test]
     async fn importing_twice_changes_nothing() {
-        let pool = blank_device().await;
+        let (_dir, pool) = blank_device().await;
         let (data, ids) = export();
         load(&pool, &data).await;
         let second = load(&pool, &data).await;
@@ -715,7 +716,7 @@ mod tests {
     /// logged instead of undoing the whole import.
     #[tokio::test]
     async fn one_bad_row_does_not_undo_the_import() {
-        let pool = blank_device().await;
+        let (_dir, pool) = blank_device().await;
         let (mut data, ids) = export();
         let missing = Uuid::new_v4().to_string();
         data["sales"][0]["client_id"] = json!(missing);

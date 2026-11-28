@@ -1548,23 +1548,16 @@ async fn import_sale_line(
 mod tests {
     use super::*;
     use crate::local_server::db;
-    use crate::local_server::state::LocalState;
+    use crate::local_server::test_support::{state_in, TestDir};
     use serde_json::json;
     use std::sync::Arc;
 
     async fn test_state() -> SharedState {
-        let path = std::env::temp_dir().join(format!("motodesk_import_{}.db", Uuid::new_v4()));
-        let pool = db::init_pool(&path).await.expect("pool");
+        let dir = TestDir::new("import");
+        let pool = db::init_pool(&dir.join("local.db")).await.expect("pool");
         db::run_migrations(&pool).await.expect("migrations");
         db::ensure_device_id(&pool).await.expect("device id");
-        Arc::new(LocalState::new(
-            pool,
-            std::env::temp_dir(),
-            "http://127.0.0.1:8080".into(),
-            None,
-            None,
-            "test-local-token".into(),
-        ))
+        Arc::new(state_in(pool, dir, None, None))
     }
 
     fn row(v: Value) -> Map<String, Value> {
