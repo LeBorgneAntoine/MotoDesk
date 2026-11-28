@@ -1190,3 +1190,61 @@ async fn every_kind_of_change_can_be_proposed_and_confirmed() {
     assert_eq!(count(&desk, "SELECT COUNT(*) FROM workshop_orders WHERE status = 'in_progress' AND label = 'Révision' AND vehicle_id IS NOT NULL").await, 1);
     desk.close();
 }
+
+#[tokio::test]
+async fn how_many_clients_is_answered_after_a_garbled_try() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    customers(&desk).await;
+    allow(&desk, "protected").await;
+
+    // What Gemini 2.5 Flash sent when a parameter was called `as`.
+    model.will_answer(calling("query", json!({ "totals": [{ "fn": "count", "as1": "nombre_de_clients" }], "datas1et": "clients" })));
+    model.will_answer(calling("query", json!({ "dataset": "clients", "totals": { "fn": "count" } })));
+    // Counting the lines of a count would say 1: refused, then asked the right way.
+    model.will_answer(calling("show_page", json!({ "title": "Clients", "blocks": [{ "type": "kpis", "items": [{ "label": "Clients", "source": "q1", "stat": "rows" }] }] })));
+    model.will_answer(calling("show_page", json!({ "title": "Clients", "blocks": [{ "type": "kpis", "items": [{ "label": "Clients", "source": "q1", "stat": "total" }] }] })));
+    model.will_answer(saying(&["Deux clients sont enregistrés."]));
+    let events = desk.chat(None, "Combien de clients sont enregistré ?").await;
+
+    let steps: Vec<&str> = events.iter().filter(|e| e["type"] == "step" && e["state"] != "running").map(|e| e["state"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["failed", "done", "failed", "done"]);
+    let page = events.iter().find(|e| e["type"] == "page").expect("a page");
+    assert_eq!(page["page"]["blocks"][0]["items"][0]["value"], 2);
+    let calls = model.calls();
+    let told = |call: usize| calls[call].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(told(1).contains("rappelle l'outil toi-même") && told(1).contains("dataset"), "{}", told(1));
+    assert!(told(3).contains("calcul d'une seule ligne"), "{}", told(3));
+
+    // Read again without a model, the figure follows.
+    sqlx::query("INSERT INTO clients (id, last_name, created_at, updated_at) VALUES ('c-3', 'Neuf', 'x', 'x')")
+        .execute(&desk.state.db)
+        .await
+        .unwrap();
+    let id = page["id"].as_str().unwrap();
+    let fresh: Value = desk
+        .call(reqwest::Method::POST, &format!("/api/assistant/artifacts/{id}/refresh"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fresh["payload"]["blocks"][0]["items"][0]["value"], 3);
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_model_whose_calls_are_all_refused_is_stopped_early() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    allow(&desk, "protected").await;
+    for _ in 0..8 {
+        model.will_answer(calling("query", json!({ "datas1et": "clients" })));
+    }
+    let events = desk.chat(None, "Combien de clients ?").await;
+    assert_eq!(model.calls().len(), 3, "each try is paid for");
+    assert!(deltas(&events).concat().contains("Je n'arrive pas à lire les données"));
+    assert_eq!(kinds(&events).last(), Some(&"done"));
+    desk.close();
+}

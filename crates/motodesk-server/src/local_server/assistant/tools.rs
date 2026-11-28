@@ -233,19 +233,45 @@ pub struct Page {
     pub refreshed_at: Option<String>,
 }
 
+/// A calculation without groups answers with one line: its figures are the cells themselves.
+fn one_line(spec: &QuerySpec) -> bool {
+    spec.group_by.is_empty() && !spec.totals.is_empty()
+}
+
+fn is_figure(kind: &str) -> bool {
+    matches!(kind, "money" | "integer" | "number" | "quantity")
+}
+
 /// An indicator from an answer.
-fn figure(table: &Table, stat: Stat, column: Option<&str>) -> Result<(String, i64), String> {
+fn figure(source: &Source, stat: Stat, column: Option<&str>) -> Result<(String, i64), String> {
+    let table = &source.table;
+    let single = one_line(&source.spec);
+    let figures: Vec<&str> = table.columns.iter().filter(|c| is_figure(&c.kind)).map(|c| c.name.as_str()).collect();
+    // With one column of figures there is no doubt which is meant.
+    let only = if figures.len() == 1 { figures.first().copied() } else { None };
     if stat == Stat::Rows {
+        // Counting the lines of a count would say 1, whatever was counted.
+        if single {
+            let columns = figures.join(", ");
+            return Err(format!("Cette source est un calcul d'une seule ligne : pour sa valeur, utilise stat \"total\" avec column ({columns})."));
+        }
         return Ok(("integer".into(), table.row_count));
     }
-    let name = column.ok_or("`column` manque pour cet indicateur.")?;
-    let (column, total) = table
+    let name = column.or(only).ok_or_else(|| format!("`column` manque pour cet indicateur ({}).", figures.join(", ")))?;
+    let at = table
         .columns
         .iter()
-        .zip(&table.totals)
-        .find(|(column, _)| column.name == name)
-        .ok_or_else(|| format!("Colonne inconnue « {name} »."))?;
-    let total = total.ok_or_else(|| format!("La colonne « {name} » ne s'additionne pas."))?;
+        .position(|column| column.name == name)
+        .ok_or_else(|| format!("Colonne inconnue « {name} » ; colonnes : {}.", figures.join(", ")))?;
+    let column = &table.columns[at];
+    if single {
+        return match table.rows.first().and_then(|row| row.get(at)) {
+            Some(query::Cell::Number(value)) if is_figure(&column.kind) => Ok((column.kind.clone(), *value)),
+            Some(query::Cell::Empty) if is_figure(&column.kind) => Ok((column.kind.clone(), 0)),
+            _ => Err(format!("La colonne « {name} » n'est pas un nombre.")),
+        };
+    }
+    let total = table.totals.get(at).copied().flatten().ok_or_else(|| format!("La colonne « {name} » ne s'additionne pas."))?;
     let value = match stat {
         Stat::Average if table.row_count == 0 => 0,
         Stat::Average => (total as f64 / table.row_count as f64).round() as i64,
@@ -260,7 +286,7 @@ fn refresh_kpis(blocks: &mut [Block], sources: &std::collections::BTreeMap<Strin
             Block::Kpis { items } => {
                 for item in items {
                     let Some(source) = sources.get(&item.source) else { continue };
-                    if let Ok((_, value)) = figure(&source.table, item.stat, item.column.as_deref()) {
+                    if let Ok((_, value)) = figure(source, item.stat, item.column.as_deref()) {
                         item.value = value;
                     }
                 }
@@ -311,7 +337,7 @@ pub struct Outcome {
 }
 
 fn error(message: impl Into<String>) -> Outcome {
-    Outcome { reply: json!({ "error": message.into() }), page: None, proposal: None }
+    Outcome { reply: json!({ "error": message.into(), "next": TRY_AGAIN }), page: None, proposal: None }
 }
 
 const MAX_PROPOSALS: usize = 5;
@@ -342,6 +368,26 @@ fn without_nulls(value: Value) -> Value {
         other => other,
     }
 }
+
+/// A question as models also write it: one condition where a list is expected, a number as text.
+fn tidied(mut value: Value) -> Value {
+    if let Value::Object(fields) = &mut value {
+        for key in ["where", "columns", "group_by", "totals", "having", "sort"] {
+            if let Some(one) = fields.get_mut(key) {
+                if one.is_object() || one.is_string() {
+                    *one = Value::Array(vec![one.take()]);
+                }
+            }
+        }
+        if let Some(limit) = fields.get("limit").and_then(Value::as_str).and_then(|t| t.trim().parse::<u64>().ok()) {
+            fields.insert("limit".into(), json!(limit));
+        }
+    }
+    value
+}
+
+/// Said with every refusal, so that the model puts its own call right rather than the person.
+const TRY_AGAIN: &str = "Corrige l'appel et rappelle l'outil toi-même : la personne ne connaît pas ces noms, ne les lui demande pas.";
 
 /// What to show while a tool runs.
 pub fn step_label(name: &str, arguments: &str) -> String {
@@ -379,7 +425,8 @@ pub fn definitions() -> Value {
                 "name": "query",
                 "description": format!(
                     "Pose une question aux données de l'atelier. Rend un identifiant (q1, q2…), le nombre de lignes, les sommes et les premières lignes. \
-                     Sans group_by ni totals : une liste des colonnes demandées. Avec : un calcul. Une date se regroupe par `date:month` ou `date:year`. \
+                     Sans group_by ni totals : une liste des colonnes demandées. Avec : un calcul. \
+                     Pour compter : {{\"dataset\":\"clients\",\"totals\":[{{\"fn\":\"count\",\"name\":\"nombre\"}}]}}. Une date se regroupe par `date:month` ou `date:year`. \
                      Pour chercher un nom, utiliser contains sur le champ client. Les montants sont en euros.\nJeux de données :{}",
                     catalog::describe()
                 ),
@@ -395,11 +442,11 @@ pub fn definitions() -> Value {
                             "properties": {
                                 "fn": { "type": "string", "enum": ["count", "sum", "average", "min", "max"] },
                                 "field": { "type": "string" },
-                                "as": { "type": "string", "description": "Nom de la colonne, en lettres, chiffres et _." }
+                                "name": { "type": "string", "description": "Nom de la colonne, en lettres, chiffres et _." }
                             },
-                            "required": ["fn", "as"]
+                            "required": ["fn"]
                         } },
-                        "having": { "type": "array", "items": filter, "description": "Conditions sur les totaux, nommés par leur `as`." },
+                        "having": { "type": "array", "items": filter, "description": "Conditions sur les totaux, désignés par leur `name`." },
                         "sort": { "type": "array", "items": {
                             "type": "object",
                             "properties": { "by": { "type": "string" }, "desc": { "type": "boolean" } },
@@ -498,9 +545,13 @@ impl Toolbox {
         if self.answers.len() >= MAX_QUESTIONS {
             return error("Trop de questions dans une même réponse.");
         }
-        let asked: QuerySpec = match serde_json::from_value(arguments) {
-            Ok(spec) => spec,
-            Err(e) => return error(format!("Question mal formée : {e}.")),
+        let asked: QuerySpec = match serde_json::from_value(tidied(arguments)) {
+            Ok(spec) => query::completed(&spec),
+            Err(e) => {
+                return error(format!(
+                    "Question mal formée : {e}. Exemple : {{\"dataset\":\"clients\",\"totals\":[{{\"fn\":\"count\",\"name\":\"nombre\"}}]}}."
+                ))
+            }
         };
         let spec = self.vault.unmask(&asked);
         let table = match query::run(&self.data_dir, &spec).await {
@@ -608,8 +659,8 @@ impl Toolbox {
     }
 
     fn kpi(&self, wanted: &WantedKpi) -> Result<Kpi, String> {
-        let table = &self.answered(&wanted.source)?.source.table;
-        let (kind, value) = figure(table, wanted.stat, wanted.column.as_deref())?;
+        let source = &self.answered(&wanted.source)?.source;
+        let (kind, value) = figure(source, wanted.stat, wanted.column.as_deref())?;
         Ok(Kpi {
             label: self.vault.reveal(&wanted.label),
             kind,
@@ -784,5 +835,43 @@ impl Toolbox {
         self.notes.push(format!("[Page affichée « {written_title} » ; questions : {}]", questions.join(" ; ")));
         let page = Page { title: self.vault.reveal(&written_title), blocks, sources, refreshed_at: None };
         Outcome { reply: json!({ "ok": true }), page: Some(page), proposal: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Words a programming language keeps for itself. A provider that turns the tools into code
+    /// renames a parameter called by one, and may rewrite the other names with it: `as` once made
+    /// `dataset` come back as `datas1et`.
+    const RESERVED: [&str; 48] = [
+        "and", "as", "assert", "async", "await", "break", "case", "catch", "class", "const", "continue", "def", "default",
+        "del", "delete", "do", "elif", "else", "enum", "except", "export", "finally", "for", "from", "function", "global",
+        "if", "import", "in", "is", "lambda", "let", "new", "nonlocal", "not", "or", "pass", "raise", "return", "static",
+        "super", "switch", "this", "try", "var", "while", "with", "yield",
+    ];
+
+    fn parameter_names<'a>(schema: &'a Value, into: &mut Vec<&'a str>) {
+        match schema {
+            Value::Object(fields) => {
+                if let Some(properties) = fields.get("properties").and_then(Value::as_object) {
+                    into.extend(properties.keys().map(String::as_str));
+                }
+                fields.values().for_each(|value| parameter_names(value, into));
+            }
+            Value::Array(items) => items.iter().for_each(|value| parameter_names(value, into)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_parameter_of_a_tool_is_a_reserved_word() {
+        let tools = definitions();
+        let mut names = Vec::new();
+        parameter_names(&tools, &mut names);
+        assert!(names.contains(&"dataset") && names.contains(&"name"), "{names:?}");
+        let reserved: Vec<&&str> = names.iter().filter(|name| RESERVED.contains(name)).collect();
+        assert!(reserved.is_empty(), "{reserved:?}");
     }
 }
