@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::access::DataAccess;
+use super::actions::{self, Api, Asked, Change, Line, LineAsked, Proposal, Record, Target};
 use super::catalog;
 use super::mask::Vault;
 use super::query::{self, QuerySpec, Table, MAX_LIMIT};
@@ -174,6 +175,17 @@ pub enum Block {
     Question { question: String, choices: Vec<String> },
     /// `sale`: the document, by identifier; `name`: its number.
     Document { sale: String, name: String },
+    /// A change a person must confirm; never laid by `show_page`.
+    Proposal {
+        id: String,
+        title: String,
+        changes: Vec<Change>,
+        /// `pending`, `applied`, `rejected` or `failed`.
+        status: String,
+        error: Option<String>,
+        /// What was made or changed, once applied.
+        record: Option<Record>,
+    },
     Columns { columns: Vec<Vec<Block>> },
 }
 
@@ -280,6 +292,9 @@ struct Answered {
 pub struct Toolbox {
     data_dir: PathBuf,
     level: DataAccess,
+    /// To read the records a proposal would change.
+    api: Api,
+    proposals: usize,
     pub vault: Vault,
     answers: Vec<Answered>,
     /// The pages laid, as the model should remember them in later messages.
@@ -291,10 +306,30 @@ pub struct Outcome {
     /// What the model reads.
     pub reply: Value,
     pub page: Option<Page>,
+    /// A change to keep, whose confirmation the page asks for.
+    pub proposal: Option<Proposal>,
 }
 
 fn error(message: impl Into<String>) -> Outcome {
-    Outcome { reply: json!({ "error": message.into() }), page: None }
+    Outcome { reply: json!({ "error": message.into() }), page: None, proposal: None }
+}
+
+const MAX_PROPOSALS: usize = 5;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WantedChange {
+    action: String,
+    #[serde(default)]
+    target: Option<Value>,
+    #[serde(default)]
+    client: Option<Value>,
+    #[serde(default)]
+    vehicle: Option<Value>,
+    #[serde(default)]
+    fields: Map<String, Value>,
+    #[serde(default)]
+    lines: Vec<Map<String, Value>>,
 }
 
 /// Models write `null` for what they leave out; leaving it out is what is meant.
@@ -321,6 +356,7 @@ pub fn step_label(name: &str, arguments: &str) -> String {
             }
         }
         "show_page" => "Mise en page".to_string(),
+        "propose" => "Préparation d'une proposition".to_string(),
         _ => "Outil inconnu".to_string(),
     }
 }
@@ -408,13 +444,35 @@ Blocs, chacun avec son `type` :\n\
                     "required": ["title", "blocks"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "propose",
+                "description": actions::describe(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": [
+                            "create_client", "update_client", "create_vehicle", "update_vehicle", "create_product",
+                            "update_product", "stock_movement", "create_order", "update_order", "create_quote"
+                        ] },
+                        "target": {},
+                        "client": {},
+                        "vehicle": {},
+                        "fields": { "type": "object" },
+                        "lines": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["action"]
+                }
+            }
         }
     ])
 }
 
 impl Toolbox {
-    pub fn new(data_dir: PathBuf, level: DataAccess, vault: Vault) -> Self {
-        Self { data_dir, level, vault, answers: Vec::new(), notes: Vec::new() }
+    pub fn new(data_dir: PathBuf, level: DataAccess, vault: Vault, api: Api) -> Self {
+        Self { data_dir, level, api, proposals: 0, vault, answers: Vec::new(), notes: Vec::new() }
     }
 
     /// Whether the model is offered the tools at all. The placeholders of earlier answers are
@@ -431,6 +489,7 @@ impl Toolbox {
         match name {
             "query" => self.query(arguments).await,
             "show_page" => self.show_page(arguments),
+            "propose" => self.propose(arguments).await,
             _ => error(format!("Outil inconnu : {name}.")),
         }
     }
@@ -452,7 +511,93 @@ impl Toolbox {
         let mut reply = self.vault.summary_for_model(&table, self.level != DataAccess::Full, ROWS_FOR_MODEL);
         reply["source"] = json!(handle);
         self.answers.push(Answered { handle, asked, source: Source { spec, table } });
-        Outcome { reply, page: None }
+        Outcome { reply, page: None, proposal: None }
+    }
+
+    /// The record a reference of the model points at: `[client 3]`, or a row of an answer.
+    fn target(&self, reference: &Value, kind: &str) -> Result<Target, String> {
+        if let Some(token) = reference.as_str() {
+            return match self.vault.client(token) {
+                Some((id, label)) if kind == "client" => Ok(Target { id, label }),
+                _ => Err(format!("Référence inconnue « {token} » : lis la fiche avec query et désigne-la par {{source, row}}.")),
+            };
+        }
+        let source = reference.get("source").and_then(Value::as_str).unwrap_or_default();
+        let row = reference.get("row").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let table = &self.answered(source)?.source.table;
+        let at = table
+            .columns
+            .iter()
+            .position(|c| c.kind == kind)
+            .ok_or_else(|| format!("{source} n'a pas de colonne « {kind} » : pose une question qui la contient."))?;
+        match table.rows.get(row).and_then(|cells| cells.get(at)) {
+            Some(query::Cell::Record { id, label }) => Ok(Target { id: id.clone(), label: label.clone() }),
+            _ => Err(format!("{source} n'a pas de « {kind} » à la ligne {row}.")),
+        }
+    }
+
+    fn asked(&self, wanted: WantedChange) -> Result<Asked, String> {
+        let kind = match wanted.action.as_str() {
+            "update_client" => "client",
+            "update_vehicle" => "vehicle",
+            "update_product" | "stock_movement" => "product",
+            "update_order" => "order",
+            _ => "",
+        };
+        let optional = |reference: &Option<Value>, kind: &str| {
+            reference.as_ref().map(|r| self.target(r, kind)).transpose()
+        };
+        let mut fields = Value::Object(wanted.fields);
+        self.vault.reveal_value(&mut fields);
+        let mut lines = Vec::new();
+        for mut line in wanted.lines {
+            let product = line.remove("product");
+            let mut rest = Value::Object(line);
+            self.vault.reveal_value(&mut rest);
+            let asked: LineAsked = serde_json::from_value(rest).map_err(|e| format!("Ligne mal formée : {e}."))?;
+            lines.push(Line { product: optional(&product, "product")?, asked });
+        }
+        Ok(Asked {
+            target: if kind.is_empty() { None } else { optional(&wanted.target, kind)? },
+            client: optional(&wanted.client, "client")?,
+            vehicle: optional(&wanted.vehicle, "vehicle")?,
+            action: wanted.action,
+            fields: fields.as_object().cloned().unwrap_or_default(),
+            lines,
+        })
+    }
+
+    async fn propose(&mut self, arguments: Value) -> Outcome {
+        if self.proposals >= MAX_PROPOSALS {
+            return error("Trop de propositions dans une même réponse.");
+        }
+        let wanted: WantedChange = match serde_json::from_value(arguments) {
+            Ok(wanted) => wanted,
+            Err(e) => return error(format!("Proposition mal formée : {e}.")),
+        };
+        let asked = match self.asked(wanted) {
+            Ok(asked) => asked,
+            Err(why) => return error(why),
+        };
+        let proposal = match actions::propose(&self.api, asked).await {
+            Ok(proposal) => proposal,
+            Err(why) => return error(why),
+        };
+        self.proposals += 1;
+        let block = Block::Proposal {
+            id: proposal.id.clone(),
+            title: proposal.title.clone(),
+            changes: proposal.changes.clone(),
+            status: "pending".into(),
+            error: None,
+            record: None,
+        };
+        let page = Page { title: proposal.title.clone(), blocks: vec![block], sources: Default::default(), refreshed_at: None };
+        let reply = json!({
+            "ok": true,
+            "status": "Proposition affichée : rien n'est écrit tant que la personne n'a pas confirmé.",
+        });
+        Outcome { reply, page: Some(page), proposal: Some(proposal) }
     }
 
     fn answered(&self, handle: &str) -> Result<&Answered, String> {
@@ -638,6 +783,6 @@ impl Toolbox {
             .collect();
         self.notes.push(format!("[Page affichée « {written_title} » ; questions : {}]", questions.join(" ; ")));
         let page = Page { title: self.vault.reveal(&written_title), blocks, sources, refreshed_at: None };
-        Outcome { reply: json!({ "ok": true }), page: Some(page) }
+        Outcome { reply: json!({ "ok": true }), page: Some(page), proposal: None }
     }
 }

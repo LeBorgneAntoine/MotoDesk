@@ -439,8 +439,11 @@ impl AssistantPage {
 
     /// What clicks on a page do.
     fn handlers(cx: &mut Context<Self>) -> canvas::Handlers {
-        let (sorting, answering, saving) = (cx.entity(), cx.entity(), cx.entity());
+        let (sorting, answering, saving, deciding) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
         canvas::Handlers {
+            decide: Rc::new(move |(proposal, confirm): (String, bool), window, cx| {
+                deciding.update(cx, |this, cx| this.decide(proposal, confirm, window, cx))
+            }),
             spreadsheet: Rc::new(move |(source, columns, name): (String, Vec<String>, String), window, cx| {
                 saving.update(cx, |this, cx| this.save_spreadsheet(source, columns, name, window, cx))
             }),
@@ -587,6 +590,45 @@ impl AssistantPage {
                 },
             );
         }
+    }
+
+    /// The person's answer to a proposal. Only this click runs it.
+    fn decide(&mut self, proposal: String, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view.deciding.is_some() {
+            return;
+        }
+        self.view.deciding = Some(proposal.clone());
+        cx.notify();
+        cx.api_in(
+            window,
+            move |client| async move {
+                if confirm { assistant::confirm_proposal(&client, &proposal).await } else { assistant::reject_proposal(&client, &proposal).await }
+            },
+            |this, answer, window, cx| {
+                this.view.deciding = None;
+                match answer {
+                    Ok(decided) => {
+                        if let Some(kept) = this.active.as_mut().and_then(|open| open.artifacts.iter_mut().find(|a| a.id == decided.id)) {
+                            *kept = decided;
+                        }
+                    }
+                    Err(error) => toast::error(humanize_error(&error, "La proposition n'a pas pu être traitée."), window, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Another page of this conversation that still waits for an answer.
+    fn next_waiting(&self) -> Option<(usize, String)> {
+        let open = self.active.as_ref()?;
+        let shown = open.active_artifact().map(|a| a.id.as_str());
+        let waiting: Vec<&Artifact> = open
+            .artifacts
+            .iter()
+            .filter(|a| Some(a.id.as_str()) != shown && matches!(&a.body, ArtifactBody::Page(page) if page.waiting()))
+            .collect();
+        waiting.first().map(|first| (waiting.len(), first.id.clone()))
     }
 
     /// Read the page's figures again. No model is asked.
@@ -980,7 +1022,12 @@ impl AssistantPage {
                     )
                 })
             })
-            .when(artifact.is_some_and(|shown| matches!(shown.body, ArtifactBody::Page(_) | ArtifactBody::Markdown(_))), |head| {
+            .when(artifact.is_some_and(|shown| match &shown.body {
+                // A page that only asks for a confirmation is nothing to print.
+                ArtifactBody::Page(page) => !page.blocks.iter().all(|block| matches!(block, motodesk_client::assistant::page::Block::Proposal { .. })),
+                ArtifactBody::Markdown(_) => true,
+                _ => false,
+            }), |head| {
                 head.child(
                     IconButton::new("assistant-pdf", IconName::FileDown)
                         .title("Enregistrer en PDF")
@@ -1071,12 +1118,26 @@ impl AssistantPage {
             }
             Some((_, ArtifactBody::Question { prompt })) => page(Alert::info().title("Question").child(prompt.clone()).into_any_element()),
         };
+        let waiting = self.next_waiting().map(|(count, id)| {
+            let text = if count == 1 { "Une autre proposition attend votre réponse.".to_string() } else { format!("{count} autres propositions attendent votre réponse.") };
+            row()
+                .flex_none()
+                .gap(m.space_3)
+                .items_center()
+                .px(m.space_3)
+                .py(m.space_2)
+                .bg(c.accent_soft)
+                .fs(m.fs_sm)
+                .child(div().flex_1().min_w_0().child(text))
+                .child(Button::new("assistant-next-proposal").small().label("Voir").on_click(cx.listener(move |this, _, _, cx| this.show_artifact(id.clone(), cx))))
+        });
         col()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(c.bg_surface)
             .child(head)
+            .when_some(waiting, |this, waiting| this.child(waiting))
             .child(div().id("assistant-canvas").flex_1().min_h_0().overflow_y_scroll().child(body))
     }
 }

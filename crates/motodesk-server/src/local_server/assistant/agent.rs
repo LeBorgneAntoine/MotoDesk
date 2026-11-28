@@ -4,6 +4,7 @@
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
+use super::actions::Proposal;
 use super::mask::Revealer;
 use super::tools::{self, Page, Toolbox};
 use super::{chat_completions_url, drain_sse_lines, extract_error_message, llm_client};
@@ -18,7 +19,8 @@ pub enum AgentEvent {
     /// The next piece of the answer, as the screen shows it.
     Delta(String),
     Step { id: String, label: String, state: StepState },
-    Page(Box<Page>),
+    /// A page, and the proposal it asks to confirm.
+    Page(Box<Page>, Option<Box<Proposal>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,7 +264,7 @@ pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResul
             let state = if outcome.reply.get("error").is_some() { StepState::Failed } else { StepState::Done };
             if let Some(page) = outcome.page {
                 run.pages += 1;
-                let _ = events.send(AgentEvent::Page(Box::new(page))).await;
+                let _ = events.send(AgentEvent::Page(Box::new(page), outcome.proposal.map(Box::new))).await;
             }
             let _ = events.send(step(state)).await;
             run.messages.push(json!({

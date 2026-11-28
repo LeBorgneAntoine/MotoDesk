@@ -105,6 +105,13 @@ impl Vault {
         self.entries.iter().find(|entry| entry.token == inner)
     }
 
+    /// The client a placeholder stands for: its identifier and its name.
+    pub fn client(&self, bracketed: &str) -> Option<(String, String)> {
+        self.find(bracketed)
+            .filter(|entry| entry.category == category(Personal::Name))
+            .map(|entry| (entry.key.clone(), entry.shown.clone()))
+    }
+
     /// The text with every known placeholder replaced by what it stands for.
     pub fn reveal(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
