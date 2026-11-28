@@ -113,6 +113,30 @@ pub async fn insert_product(
     id
 }
 
+/// Damage one byte of a stored shared-folder chunk, as a bad disk or a meddling hand would.
+///
+/// The byte is XORed, not overwritten with a constant: the sealed content is random, so a
+/// constant is already there once in 256 runs. Done here rather than in SQL, where joining
+/// blobs with `||` would store the result as text.
+pub async fn damage_shared_chunk(state: &SharedState, idx: i64) {
+    let (content_id, mut data): (String, Vec<u8>) =
+        sqlx::query_as("SELECT content_id, data FROM shared_file_chunks WHERE idx = $1")
+            .bind(idx)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    // The first byte after the 12-byte nonce: ciphertext, however short the chunk is.
+    data[12] ^= 0x01;
+    let done = sqlx::query("UPDATE shared_file_chunks SET data = $1 WHERE content_id = $2 AND idx = $3")
+        .bind(data)
+        .bind(content_id)
+        .bind(idx)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
 /// Trading that happened before today, which the routes cannot produce because
 /// a chain refuses to go backwards. Inserted straight into the journal so
 /// closures and archives can be exercised over a finished period.

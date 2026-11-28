@@ -1,7 +1,7 @@
 //! Rules of the shared folder: who sees what, how files are stored, and what tampering does.
 
 use super::*;
-use crate::local_server::test_support::shop;
+use crate::local_server::test_support::{damage_shared_chunk, shop};
 
 fn admin() -> Actor {
     Actor { user_id: "admin-1".into(), name: "Alice".into(), is_admin: true }
@@ -305,11 +305,9 @@ async fn stored_content_that_was_tampered_with_or_cut_short_is_not_returned_as_g
     let file = upload(&state, &admin(), &f.id, "a.bin", &data).await;
 
     // One byte flipped in a chunk.
-    sqlx::query("UPDATE shared_file_chunks SET data = substr(data, 1, 40) || x'00' || substr(data, 42) WHERE idx = 0")
-        .execute(&state.db)
-        .await
-        .unwrap();
-    assert!(read_all(&state, &admin(), &file.id).await.is_err());
+    damage_shared_chunk(&state, 0).await;
+    let err = read_all(&state, &admin(), &file.id).await.unwrap_err();
+    assert!(matches!(&err, LocalError::Internal(e) if e.to_string().contains("damaged content")), "{err:?}");
 
     // A chunk removed (a truncated file).
     let file2 = upload(&state, &admin(), &f.id, "b.bin", &data).await;
