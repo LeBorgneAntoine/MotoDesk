@@ -236,6 +236,10 @@ impl Desk {
             .await
             .unwrap()
     }
+
+    fn close(self) {
+        let _ = std::fs::remove_dir_all(&self.state.data_dir);
+    }
 }
 
 /// One line of the model's stream carrying a piece of text.
@@ -305,6 +309,7 @@ async fn the_app_talks_to_openrouter_and_nothing_else_changes_that() {
         assistant::models_url(&state.openrouter_url),
         "https://openrouter.ai/api/v1/models"
     );
+    let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
 #[tokio::test]
@@ -360,6 +365,7 @@ async fn an_answer_streamed_in_pieces_arrives_whole_and_is_kept() {
             { "role": "user", "content": "Où en est la facture   Dupont ?" },
         ])
     );
+    desk.close();
 }
 
 #[tokio::test]
@@ -411,6 +417,7 @@ async fn a_second_message_keeps_the_title_and_sends_what_was_said_before() {
     let listed = desk.conversations().await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["title"], "Combien de motos en atelier ?");
+    desk.close();
 }
 
 #[tokio::test]
@@ -433,6 +440,7 @@ async fn a_key_openrouter_refuses_ends_the_answer_with_its_message() {
     );
     assert_eq!(kept["artifacts"], json!([]));
     assert_eq!(kept["active_artifact_id"], Value::Null);
+    desk.close();
 }
 
 #[tokio::test]
@@ -444,6 +452,7 @@ async fn a_refusal_without_a_message_says_which_status_came_back() {
     let events = desk.chat(None, "Bonjour").await;
     assert_eq!(kinds(&events), ["start", "error"]);
     assert_eq!(events[1]["message"], "OpenRouter a répondu HTTP 502 Bad Gateway.");
+    desk.close();
 }
 
 #[tokio::test]
@@ -478,6 +487,7 @@ async fn an_error_in_the_middle_of_the_stream_leaves_no_half_answer() {
     );
     assert_eq!(kept["artifacts"], json!([]));
     assert_eq!(kept["active_artifact_id"], Value::Null);
+    desk.close();
 }
 
 #[tokio::test]
@@ -496,6 +506,7 @@ async fn a_model_that_says_nothing_is_reported_as_such() {
         stored(&kept),
         [("user", "Bonjour"), ("assistant", "Le modèle n'a rien renvoyé.")]
     );
+    desk.close();
 }
 
 #[tokio::test]
@@ -532,6 +543,7 @@ async fn what_is_refused_here_never_reaches_the_model() {
 
     assert!(model.calls().is_empty());
     assert!(desk.conversations().await.is_empty());
+    desk.close();
 }
 
 #[tokio::test]
@@ -561,6 +573,7 @@ async fn the_connection_test_counts_the_models_or_says_the_key_is_refused() {
     assert!(calls.iter().all(|c| c.path == "/models"));
     assert_eq!(calls[0].authorization, format!("Bearer {KEY}"));
     assert_eq!(calls[1].authorization, format!("Bearer {REFUSED_KEY}"));
+    desk.close();
 }
 
 // ---- the data tools ----------------------------------------------------------------------------
@@ -734,6 +747,7 @@ async fn a_question_about_the_shop_is_answered_with_a_page_and_no_name_leaves_th
     assert_eq!(sent["cost_usd"], 0.002);
     assert_eq!(sent["messages"].as_array().unwrap().len(), 6);
     holds_no_one(&sent);
+    desk.close();
 }
 
 #[tokio::test]
@@ -751,6 +765,7 @@ async fn without_an_accepted_access_the_model_is_offered_nothing() {
     assert_eq!(calls[0].body.get("tools"), None);
     assert_eq!(calls[0].body["messages"][0]["content"], SYSTEM_PROMPT);
     holds_no_one(&calls[0].body);
+    desk.close();
 }
 
 #[tokio::test]
@@ -770,6 +785,7 @@ async fn full_access_sends_names_and_they_are_not_sent_again_once_withdrawn() {
     model.will_answer(saying(&["Bien."]));
     desk.chat(Some(id), "Merci").await;
     holds_no_one(&model.calls()[2].body);
+    desk.close();
 }
 
 #[tokio::test]
@@ -790,6 +806,7 @@ async fn a_question_that_cannot_be_answered_goes_back_to_the_model() {
     let told = |call: usize| calls[call].body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
     assert!(told(1).contains("Jeu de données inconnu"), "{}", told(1));
     assert!(told(2).contains("Source inconnue"), "{}", told(2));
+    desk.close();
 }
 
 #[tokio::test]
@@ -804,6 +821,7 @@ async fn a_model_that_never_stops_asking_is_stopped() {
     assert_eq!(kinds(&events).last(), Some(&"done"));
     assert_eq!(model.calls().len(), 8);
     assert!(deltas(&events).concat().contains("trop d'étapes"));
+    desk.close();
 }
 
 #[tokio::test]
@@ -825,6 +843,7 @@ async fn a_second_message_waits_for_the_answer_still_being_made() {
     let last = model.calls().last().unwrap().body["messages"].clone();
     let said: Vec<&str> = last.as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).skip(1).collect();
     assert_eq!(said, ["Un", "Bonjour.", "Deux", "Deux mots lents.", "Trois"]);
+    desk.close();
 }
 
 /// A message refused for what was chosen: the reason given.
@@ -845,6 +864,7 @@ async fn nothing_is_sent_before_someone_chose_nor_while_turned_off() {
     assert_eq!(refused(&desk).await, "L'assistant est désactivé sur ce poste.");
     assert!(model.calls().is_empty());
     assert!(desk.conversations().await.is_empty());
+    desk.close();
 }
 
 #[tokio::test]
@@ -877,6 +897,7 @@ async fn a_stopped_answer_keeps_what_was_written() {
     let answer = stored(&kept)[1].1;
     assert!(answer.starts_with("mot0 mot1 mot2 ") && answer.ends_with("(Réponse interrompue.)"), "{answer}");
     assert!(!answer.contains("mot79"));
+    desk.close();
 }
 
 #[tokio::test]
@@ -944,6 +965,7 @@ async fn a_page_with_every_block_is_laid_and_its_figures_read_again_without_a_mo
 
     let missing = desk.call(reqwest::Method::POST, "/api/assistant/artifacts/nothing/refresh").send().await.unwrap();
     assert_eq!(missing.status(), 404);
+    desk.close();
 }
 
 #[tokio::test]
