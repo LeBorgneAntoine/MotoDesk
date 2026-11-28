@@ -238,10 +238,26 @@ async fn round(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResult<
 /// Make the answer. Steps, pages and text are told on `events` as they come.
 pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResult<()> {
     let mut refused_rounds = 0;
+    let mut retried = false;
     let mut stopped = "L'assistant s'est arrêté après trop d'étapes : précisez la demande.";
     for number in 0..MAX_ROUNDS {
         let answered = round(run, events).await?;
         if answered.calls.is_empty() || !run.tools.offered() {
+            // Some models now and then answer a tool's result with nothing at all: they are
+            // asked once more, and failing that the person is shown what was read for them.
+            let silent = number > 0 && answered.content.is_empty() && answered.calls.is_empty() && run.pages == 0;
+            if silent && !retried {
+                retried = true;
+                continue;
+            }
+            if let Some(page) = silent.then(|| run.tools.result_page()).flatten() {
+                run.pages += 1;
+                let _ = events.send(AgentEvent::Page(Box::new(page), None)).await;
+                let found = "Voici le résultat de la lecture des données.";
+                let found = if run.written.is_empty() { found.to_string() } else { format!("\n\n{found}") };
+                run.written.push_str(&found);
+                say(run, found, events).await;
+            }
             return Ok(());
         }
 
