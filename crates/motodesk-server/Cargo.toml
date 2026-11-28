@@ -38,6 +38,8 @@ mdns-sd = "0.11"
 # This PC's own addresses, to be read out to another that cannot find it (already a dependency
 # of mdns-sd).
 if-addrs = "0.13"
+# The SQL console's authorizer, which sqlx does not wrap (it is the same SQLite as sqlx's).
+libsqlite3-sys = "0.30"
 sqlparser = "0.51"
 hmac = "0.12"
 sha2 = "0.10"
