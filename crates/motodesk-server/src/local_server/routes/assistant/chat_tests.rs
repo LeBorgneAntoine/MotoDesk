@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::local_server::assistant::access::{self, DataAccess};
 use crate::local_server::assistant::{self, OPENROUTER_API, SYSTEM_PROMPT};
 use crate::local_server::local_accounts;
 use crate::local_server::local_auth::LOCAL_TOKEN_HEADER;
@@ -159,6 +160,8 @@ impl Desk {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        // Someone has read the notice and chosen that the model reads none of the data.
+        access::store(&state.data_dir, DataAccess::Off, true).unwrap();
         Self {
             base: format!("http://{addr}"),
             token: state.local_token.clone(),
@@ -837,5 +840,59 @@ async fn a_second_message_waits_for_the_answer_still_being_made() {
     let last = model.calls().last().unwrap().body["messages"].clone();
     let said: Vec<&str> = last.as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).skip(1).collect();
     assert_eq!(said, ["Un", "Bonjour.", "Deux", "Deux mots lents.", "Trois"]);
+    desk.close();
+}
+
+/// A message refused for what was chosen: the reason given.
+async fn refused(desk: &Desk) -> String {
+    let res = desk.post_chat(None, "Bonjour", MODEL).await;
+    assert_eq!(res.status(), 409);
+    res.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn nothing_is_sent_before_someone_chose_nor_while_turned_off() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    std::fs::remove_file(desk.state.data_dir.join("assistant.access.json")).unwrap();
+
+    assert!(refused(&desk).await.starts_with("Avant le premier message"));
+    access::store(&desk.state.data_dir, DataAccess::Full, false).unwrap();
+    assert_eq!(refused(&desk).await, "L'assistant est désactivé sur ce poste.");
+    assert!(model.calls().is_empty());
+    assert!(desk.conversations().await.is_empty());
+    desk.close();
+}
+
+#[tokio::test]
+async fn a_stopped_answer_keeps_what_was_written() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    let words: Vec<String> = (0..80).map(|i| format!("mot{i} ")).collect();
+    let body = stream_of(&words.iter().map(String::as_str).collect::<Vec<_>>());
+    let at: Vec<usize> = (1..80).map(|i| i * body.len() / 80).collect();
+    model.will_answer(Answer::Stream(cut(&body, &at)));
+
+    let mut res = desk.post_chat(None, "Raconte", MODEL).await;
+    let mut heard = String::new();
+    while !heard.contains("mot2 ") {
+        heard.push_str(&String::from_utf8_lossy(&res.chunk().await.unwrap().unwrap()));
+    }
+    let id = desk.conversations().await[0]["id"].as_str().unwrap().to_string();
+    let stopped = desk
+        .call(reqwest::Method::POST, &format!("/api/assistant/conversations/{id}/stop"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 204);
+    while let Some(chunk) = res.chunk().await.unwrap() {
+        heard.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(heard.contains("\"type\":\"done\""), "{heard}");
+
+    let kept = desk.conversation(&id).await;
+    let answer = stored(&kept)[1].1;
+    assert!(answer.starts_with("mot0 mot1 mot2 ") && answer.ends_with("(Réponse interrompue.)"), "{answer}");
+    assert!(!answer.contains("mot79"));
     desk.close();
 }

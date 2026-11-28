@@ -64,7 +64,7 @@ L'interface est en français et ciblée sur Windows 10 et 11.
 | **Caisse** | Mode comptoir tactile : douchette, espèces, carte, chèque, attente, clôture à l'aveugle, ticket de caisse. |
 | **Comptabilité** | Journaux, récapitulatif de TVA, balance âgée, export FEC, clôtures journalières, mensuelles et annuelles, archives, contrôle d'intégrité. |
 | **Import** | Assistant d'import CSV (clients, produits, catégories, véhicules, ventes) et reprise en masse depuis l'ancien logiciel du magasin. |
-| **Assistant** | Assistant conversationnel optionnel qui lit et agit sur les modules via les mêmes API que l'interface, avec confirmation avant toute modification. Nécessite votre propre clé OpenRouter. |
+| **Assistant** | Assistant conversationnel optionnel : il répond sur vos clients, paiements et ventes par des tableaux et des indicateurs remplis depuis la base, sans rien modifier, noms et coordonnées gardés sur le poste en mode protégé. Nécessite votre propre clé OpenRouter. |
 | **Équipe** | Comptes employés, rôles, invitations. |
 | **Sauvegarde** | Sauvegardes chiffrées automatiques ou manuelles, restauration sur un nouvel ordinateur. |
 

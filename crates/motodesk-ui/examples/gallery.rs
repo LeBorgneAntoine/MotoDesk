@@ -357,6 +357,16 @@ impl Gallery {
                         .gap(m.space_6)
                         .items_start()
                         .child(div().w(px(360.)).child(Composer::new("message", &self.message).on_send(|_, _| {})))
+                        .child(div().w(px(360.)).child(Composer::new("message-busy", &self.message).loading(true).on_stop(|_, _| {})))
+                        .child(Activity::new([
+                            ("Lecture : paiements", ActivityState::Done),
+                            ("Lecture : inconnue", ActivityState::Failed),
+                            ("Mise en page", ActivityState::Running),
+                        ]))
+                        .child(div().w(px(520.)).h(px(120.)).child(
+                            SplitPane::new("split", div().size_full().p(px(8.)).child("Conversation"), div().size_full().p(px(8.)).child("Canevas"))
+                                .left_width(px(200.), px(120.)..px(360.)),
+                        ))
                         .child(div().w(px(420.)).child(Prose::new("prose", "## Révision des 600 km\n\nÀ prévoir : **vidange**, filtre et `tension de chaîne`.\n\n| Poste | Durée |\n| --- | ---: |\n| Vidange | 0,5 h |\n| Contrôles | 1 h |\n\n> Voir le module [Ventes](#/sales)."))),
                 ),
             )

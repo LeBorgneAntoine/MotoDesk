@@ -27,6 +27,8 @@ pub struct AssistantState {
     /// The conversations of a PC without a key, the latest first.
     pub demo: Vec<Conversation>,
     pub ids: Ids,
+    /// The conversation that was open, to find it again after a visit to another screen.
+    pub last_open: Option<String>,
 }
 
 struct GlobalAssistant(Entity<AssistantState>);
@@ -38,7 +40,7 @@ impl AssistantState {
     pub fn init(data_dir: &Path, cx: &mut App) {
         let store = PrefsStore::in_dir(data_dir);
         let prefs = store.load();
-        let state = cx.new(|_| AssistantState { store, prefs, demo: Vec::new(), ids: Ids::default() });
+        let state = cx.new(|_| AssistantState { store, prefs, demo: Vec::new(), ids: Ids::default(), last_open: None });
         cx.set_global(GlobalAssistant(state));
     }
 

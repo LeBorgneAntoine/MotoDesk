@@ -4,7 +4,7 @@
 //! service beside the database (and in the system's keychain), the model in a file of this PC.
 //! Only an administrator sets, tests or erases the key; anyone chooses the model.
 
-use motodesk_client::assistant::{self, CURATED_MODELS, CUSTOM_MODEL, Credentials};
+use motodesk_client::assistant::{self, Access, CURATED_MODELS, CUSTOM_MODEL, Credentials, DataAccess};
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
@@ -29,11 +29,33 @@ pub struct AssistantSettings {
     key: TextModel,
     model: SelectModel,
     slug: TextModel,
+    /// What may be sent; `None` until the service has said.
+    access: Option<Access>,
+    data: SelectModel,
     _subscriptions: Vec<Subscription>,
 }
 
 /// What the list and the field show for a stored choice: a model of the list, or « another »
 /// with its identifier.
+/// The choices of what the model reads, as the list shows them.
+const LEVELS: [(&str, &str, DataAccess); 3] = [
+    ("off", "Aucune donnée de l'atelier", DataAccess::Off),
+    ("protected", "Mode protégé (recommandé)", DataAccess::Protected),
+    ("full", "Accès complet", DataAccess::Full),
+];
+
+fn level_value(level: DataAccess) -> &'static str {
+    LEVELS.iter().find(|(_, _, known)| *known == level).map_or("off", |(value, _, _)| value)
+}
+
+fn level_explained(level: DataAccess) -> &'static str {
+    match level {
+        DataAccess::Off => "Le modèle ne voit que la conversation.",
+        DataAccess::Protected => "Le modèle lit clients, paiements et ventes. Noms, téléphones, e-mails, adresses et notes sont remplacés par des repères avant l'envoi ; montants, dates et références partent tels quels.",
+        DataAccess::Full => "Le modèle lit les données telles quelles : noms et coordonnées de vos clients sont envoyés à OpenRouter et au fournisseur du modèle.",
+    }
+}
+
 fn shown_choice(default_model: &str, custom_slug: &str) -> (String, String) {
     if !custom_slug.trim().is_empty() {
         return (CUSTOM_MODEL.to_string(), custom_slug.trim().to_string());
@@ -76,7 +98,16 @@ impl AssistantSettings {
             .collect();
         let model = SelectModel::new(options, Some(selected.as_str()), window, cx);
 
+        let levels = LEVELS.iter().map(|(value, label, _)| SelectOption::new(*value, *label)).collect();
+        let data = SelectModel::new(levels, Some("off"), window, cx);
+
         let subscriptions = vec![
+            data.on_change(window, cx, |this: &mut Self, _, window, cx| {
+                let chosen = this.data.value(cx);
+                let Some(level) = LEVELS.iter().find(|(value, _, _)| Some(*value) == chosen.as_deref()).map(|(_, _, level)| *level) else { return };
+                let enabled = this.access.as_ref().is_none_or(|access| access.enabled);
+                this.keep_access(level, enabled, window, cx);
+            }),
             key.on_event(window, cx, |this: &mut Self, event, window, cx| match event {
                 TextEvent::Submitted { .. } => this.save_key(window, cx),
                 // The button follows what is typed.
@@ -93,8 +124,9 @@ impl AssistantSettings {
                 _ => {}
             }),
         ];
-        let mut view = Self { status: None, error: None, busy: None, key, model, slug, _subscriptions: subscriptions };
+        let mut view = Self { status: None, error: None, busy: None, key, model, slug, access: None, data, _subscriptions: subscriptions };
         view.refresh(cx);
+        view.read_access(window, cx);
         view
     }
 
@@ -109,6 +141,47 @@ impl AssistantSettings {
                 match answer {
                     Ok(status) => this.status = Some(status),
                     Err(error) => this.error = Some(humanize_error(&error, "Impossible de lire la clé.")),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn read_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.api_in(
+            window,
+            |client| async move { assistant::access(&client).await },
+            |this, answer, window, cx| {
+                match answer {
+                    Ok(access) => {
+                        this.data.set_value(level_value(access.level), window, cx);
+                        this.access = Some(access);
+                    }
+                    Err(error) => this.error = Some(humanize_error(&error, "Impossible de lire ce qui peut être envoyé.")),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn keep_access(&mut self, level: DataAccess, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Setting the list to what is kept is not a choice made.
+        if self.access.as_ref().is_some_and(|access| access.chosen() && (access.level, access.enabled) == (level, enabled)) {
+            return;
+        }
+        cx.api_in(
+            window,
+            move |client| async move { assistant::set_access(&client, level, enabled).await },
+            |this, answer, window, cx| {
+                match answer {
+                    Ok(access) => {
+                        this.access = Some(access);
+                        toast::success("Choix enregistré sur cet appareil.", window, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(humanize_error(&error, "Ce choix n'a pas pu être enregistré."));
+                        this.read_access(window, cx);
+                    }
                 }
                 cx.notify();
             },
@@ -241,6 +314,7 @@ impl Render for AssistantSettings {
         let slug_refused = other && !slug.trim().is_empty() && !assistant::is_valid_model_slug(&slug);
         let slug_kept = other && AssistantState::global(cx).read(cx).prefs.custom_slug == slug.trim() && !slug.trim().is_empty();
         let busy = self.busy;
+        let access = self.access.clone();
 
         col()
             .max_w(px(640.))
@@ -300,6 +374,23 @@ impl Render for AssistantSettings {
                         "Identifiant exact, par exemple anthropic/claude-sonnet-4.5."
                     })
                 })
+            })
+            .when_some(access, |this, access| {
+                this.child(
+                    FormField::new("Données de l'atelier")
+                        .hint(level_explained(access.level))
+                        .child(Select::new(&self.data).disabled(!is_admin)),
+                )
+                .child(
+                    Switch::new("assistant-enabled", access.enabled)
+                        .label("Assistant activé sur ce poste")
+                        .hint("Désactivé, il n'envoie plus rien.")
+                        .disabled(!is_admin)
+                        .on_change({
+                            let (view, level) = (cx.entity(), access.level);
+                            move |on, window, cx| view.update(cx, |this, cx| this.keep_access(level, on, window, cx))
+                        }),
+                )
             })
     }
 }

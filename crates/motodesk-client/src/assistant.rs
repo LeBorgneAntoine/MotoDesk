@@ -4,6 +4,8 @@
 //! The key and the chosen model belong to this PC. The key is kept by the service outside the
 //! shop's settings (those travel to every PC); the model is kept in a file of its own.
 
+pub mod page;
+
 use std::path::Path;
 
 use axum::http::Method;
@@ -49,6 +51,64 @@ pub struct Reachable {
 /// Ask OpenRouter, with the stored key, which models it offers. Administrators only.
 pub async fn test_connection(client: &Client) -> ApiResult<Reachable> {
     client.post("/api/assistant/test", &serde_json::json!({})).await
+}
+
+// ---- what may be sent ----------------------------------------------------------------------------
+
+/// What the model may read of the shop's data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DataAccess {
+    /// Nothing: it only sees the conversation.
+    #[default]
+    Off,
+    /// The data, with placeholders for what is about a person.
+    Protected,
+    /// The data as it is.
+    Full,
+}
+
+/// What was chosen for this PC.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Access {
+    #[serde(default)]
+    pub level: DataAccess,
+    pub enabled: bool,
+    /// `None`: nobody has chosen yet, and nothing may be sent.
+    #[serde(default)]
+    pub chosen_at: Option<String>,
+}
+
+impl Access {
+    pub fn chosen(&self) -> bool {
+        self.chosen_at.is_some()
+    }
+}
+
+pub async fn access(client: &Client) -> ApiResult<Access> {
+    client.get("/api/assistant/access").await
+}
+
+/// Administrators only.
+pub async fn set_access(client: &Client, level: DataAccess, enabled: bool) -> ApiResult<Access> {
+    client.put("/api/assistant/access", &serde_json::json!({ "level": level, "enabled": enabled })).await
+}
+
+/// Exactly what was sent to the model to get one answer, and what it cost.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Sent {
+    pub messages: Value,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
+pub async fn sent(client: &Client, message_id: &str) -> ApiResult<Sent> {
+    client.get(format!("/api/assistant/messages/{}/sent", encode(message_id))).await
+}
+
+/// Stop the answer being written in a conversation.
+pub async fn stop(client: &Client, conversation_id: &str) -> ApiResult<()> {
+    client.call(Method::POST, format!("/api/assistant/conversations/{}/stop", encode(conversation_id))).done().await
 }
 
 // ---- the model ---------------------------------------------------------------------------------
@@ -144,12 +204,16 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub id: String,
     pub role: Role,
     pub content: String,
     pub created_at: String,
+    /// What OpenRouter charged for this answer, in US dollars.
+    pub cost_usd: Option<f64>,
+    /// Whether what was sent to get this answer can be read back.
+    pub has_sent: bool,
 }
 
 /// Where a request to act on the shop's data stands.
@@ -183,6 +247,8 @@ pub struct Kpi {
 pub enum ArtifactBody {
     /// A document, written in markdown.
     Markdown(String),
+    /// A page of the canvas, with its figures and tables.
+    Page(page::Page),
     Table { columns: Vec<String>, rows: Vec<Vec<String>> },
     Kpis(Vec<Kpi>),
     Permission { tool: String, summary: String, status: Permission },
@@ -196,7 +262,7 @@ pub struct Artifact {
     pub body: ArtifactBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
@@ -225,6 +291,10 @@ struct MessageDto {
     content: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    has_sent: bool,
 }
 
 #[derive(Deserialize)]
@@ -256,16 +326,17 @@ fn message_from(dto: MessageDto) -> Option<Message> {
         "assistant" => Role::Assistant,
         _ => return None,
     };
-    Some(Message { id: dto.id, role, content: dto.content, created_at: dto.created_at })
+    Some(Message { id: dto.id, role, content: dto.content, created_at: dto.created_at, cost_usd: dto.cost_usd, has_sent: dto.has_sent })
 }
 
 /// An artifact of a kind this interface does not know is left out.
 fn artifact_from(dto: ArtifactDto) -> Option<Artifact> {
-    if dto.kind != "markdown" {
-        return None;
-    }
-    let body = dto.payload.get("body").and_then(Value::as_str).unwrap_or_default().to_string();
-    Some(Artifact { id: dto.id, title: dto.title, body: ArtifactBody::Markdown(body) })
+    let body = match dto.kind.as_str() {
+        "markdown" => ArtifactBody::Markdown(dto.payload.get("body").and_then(Value::as_str).unwrap_or_default().to_string()),
+        "page" => ArtifactBody::Page(serde_json::from_value(dto.payload).ok()?),
+        _ => return None,
+    };
+    Some(Artifact { id: dto.id, title: dto.title, body })
 }
 
 fn conversation_from(dto: ConversationDto) -> Conversation {
@@ -324,17 +395,35 @@ pub struct ChatRequest {
     pub model: String,
 }
 
-/// What the service says while the model answers, in this order: one `Start`, the answer in
-/// pieces, then `Done` or `Error`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// How far one of the things the assistant does for an answer has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StepState {
+    Running,
+    Done,
+    /// Refused: the model is told why and may try otherwise.
+    Failed,
+}
+
+/// What the service says while the model answers, in this order: one `Start`, then the answer in
+/// pieces among the steps and pages of the work, then `Done` or `Error`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ChatEvent {
     /// The message is recorded: the conversation and both messages have their identifiers.
     Start { conversation_id: String, user_message_id: String, assistant_message_id: String },
     /// The next piece of the answer.
     Delta { text: String },
+    /// Something the assistant is doing; told again when it is over.
+    Step { id: String, label: String, state: StepState },
+    /// A page laid on the canvas.
+    Page { id: String, title: String, page: page::Page },
     /// The answer is whole and kept.
-    Done { title: String },
+    Done {
+        title: String,
+        #[serde(default)]
+        cost_usd: Option<f64>,
+    },
     /// The model could not answer; `message` says why and stands as the answer.
     Error { message: String },
 }
@@ -472,7 +561,7 @@ mod tests {
             ChatEvent::Start { conversation_id: "c1".into(), user_message_id: "u1".into(), assistant_message_id: "a1".into() },
             ChatEvent::Delta { text: "Révision ".into() },
             ChatEvent::Delta { text: "à 600 km".into() },
-            ChatEvent::Done { title: "Révision".into() },
+            ChatEvent::Done { title: "Révision".into(), cost_usd: None },
         ];
         // In one piece, byte by byte (every accented letter is cut in two), and in uneven pieces.
         for size in [whole.len(), 1, 7] {

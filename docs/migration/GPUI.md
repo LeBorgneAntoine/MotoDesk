@@ -39,7 +39,7 @@ sur une branche à part.
 | Employés : comptes du réseau local, clé de récupération, postes du réseau | migré |
 | Employés : équipe d'une entreprise en ligne (rôles, invitation, fiche) | migré, vu contre un service de démonstration seulement |
 | Caisse (ouverture de session, recherche et lecture de codes, panier, encaissement en espèces, carte, chèque ou à plusieurs, tickets en attente, tiroir, clôture) | migré, sans imprimante, tiroir ni terminal réels |
-| Assistant (conversations, échange, canevas, clé et modèle du poste) | migré, sans échange avec un vrai modèle |
+| Assistant (conversations, échange, canevas, clé et modèle du poste) | migré ; depuis, il lit les données et dresse des pages (`docs/assistant/ARCHITECTURE.md`), essayé avec un vrai modèle |
 | Modèles (bibliothèque, éditeur de mise en page, aperçu, export PDF) | migré |
 | Arrière-plan (icône près de l'horloge, fenêtre cachée à la fermeture, démarrage avec Windows, une seule copie à la fois) | migré, sous Windows ; l'entrée de démarrage est écrite par le programme installé et retirée par la désinstallation (essayé) ; l'icône et son menu n'ont pas été essayés, ni un vrai démarrage de session |
 | Mises à jour (recherche automatique, bandeau, nouveautés, téléchargement vérifié, carte des réglages) | migré ; l'installateur lancé avec les options d'une mise à jour remplace le programme ouvert et le relance (essayé à la main) ; une mise à jour de bout en bout depuis l'application demande deux versions publiées |

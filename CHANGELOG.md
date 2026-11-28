@@ -12,6 +12,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
+- Assistant : posez une question sur l'atelier (« les clients qui ont payé plus de 300 € ce mois-ci ») et le canevas affiche indicateurs et tableau, remplis depuis vos données (clients, paiements, ventes). Avant le premier message, un administrateur choisit ce qui peut être envoyé : en mode protégé, noms et coordonnées sont remplacés par des repères et restent sur le poste. Sous chaque réponse, « Ce qui a été envoyé » et son coût ; une réponse en cours s'arrête d'un bouton.
 - Centre de notifications dans la barre de titre : les bandeaux qui occupaient le haut des écrans y sont réunis, avec leurs actions. Une sauvegarde automatique qui échoue y est désormais signalée.
 - Sauvegardes copiées hors du poste : choisissez dans Réglages › Sauvegardes un dossier (clé USB, disque externe, réseau, dossier synchronisé) où chaque sauvegarde est aussi écrite. Une copie qui échoue est signalée, sans faire échouer la sauvegarde.
 - Réseau local : liste des postes et « Retirer ce poste » pour un poste perdu ou volé. La clé du réseau change, l'administrateur choisit un nouveau mot de passe, et chaque autre poste est reconnecté par un administrateur (ses données sont conservées). Un poste qui a perdu sa clé se reconnecte de la même façon.

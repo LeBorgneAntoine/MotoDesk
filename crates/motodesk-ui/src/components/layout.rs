@@ -5,10 +5,11 @@ use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::TitleBar as KitTitleBar;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, CursorStyle, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::components::content::{Heading, HeadingSize};
@@ -509,5 +510,40 @@ impl RenderOnce for FilterRail {
                         .child(text),
                 )
             })
+    }
+}
+
+// ---- SplitPane ------------------------------------------------------------------------------
+
+/// Two panes side by side with a divider that is dragged. The left one keeps the width it was
+/// given when the window changes; the right one takes what is left.
+#[derive(IntoElement)]
+pub struct SplitPane {
+    id: ElementId,
+    width: Pixels,
+    range: std::ops::Range<Pixels>,
+    left: AnyElement,
+    right: AnyElement,
+}
+
+impl SplitPane {
+    pub fn new(id: impl Into<ElementId>, left: impl IntoElement, right: impl IntoElement) -> Self {
+        Self { id: id.into(), width: px(400.), range: px(300.)..px(720.), left: left.into_any_element(), right: right.into_any_element() }
+    }
+
+    /// The width the left pane opens with, and between which it can be dragged.
+    pub fn left_width(mut self, width: Pixels, range: std::ops::Range<Pixels>) -> Self {
+        self.width = width;
+        self.range = range;
+        self
+    }
+}
+
+impl RenderOnce for SplitPane {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let pane = |child: AnyElement| div().size_full().min_w_0().min_h_0().flex().flex_col().child(child);
+        h_resizable(self.id)
+            .child(resizable_panel().size(self.width).size_range(self.range).fixed().child(pane(self.left)))
+            .child(resizable_panel().child(pane(self.right)))
     }
 }

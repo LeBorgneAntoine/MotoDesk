@@ -10,9 +10,9 @@ use gpui_kit::{App, ElementId, InteractiveElement as _, IntoElement, ParentEleme
 
 use crate::components::content::Spinner;
 use crate::components::controls::{IconButton, IconButtonSize};
-use crate::components::icon::IconName;
+use crate::components::icon::{Icon, IconName};
 use crate::components::text_field::TextModel;
-use crate::style::with_focus_mark;
+use crate::style::{StyleExt as _, col, row, with_focus_mark};
 use crate::theme::Themed;
 use crate::tokens::line_height;
 
@@ -30,11 +30,12 @@ pub struct Composer {
     loading: bool,
     disabled: bool,
     on_send: Option<SendHandler>,
+    on_stop: Option<SendHandler>,
 }
 
 impl Composer {
     pub fn new(id: impl Into<SharedString>, model: &TextModel) -> Self {
-        Self { id: id.into(), model: model.clone(), loading: false, disabled: false, on_send: None }
+        Self { id: id.into(), model: model.clone(), loading: false, disabled: false, on_send: None, on_stop: None }
     }
 
     /// An answer is being written: the button turns into a spinner and nothing can be sent.
@@ -52,6 +53,12 @@ impl Composer {
         self.on_send = Some(Rc::new(handler));
         self
     }
+
+    /// While an answer is being written, the spinner becomes a button that stops it.
+    pub fn on_stop(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_stop = Some(Rc::new(handler));
+        self
+    }
 }
 
 impl RenderOnce for Composer {
@@ -61,7 +68,13 @@ impl RenderOnce for Composer {
         let focused = !self.disabled && self.model.is_focused(window, cx);
         let can_send = !self.disabled && !self.loading && !self.model.text(cx).trim().is_empty();
         let field = self.model.area().map(|state| KitTextarea::new(&state).appearance(false).disabled(self.disabled));
-        let send = if self.loading {
+        let send = if let Some(stop) = self.on_stop.filter(|_| self.loading) {
+            IconButton::new(ElementId::Name(format!("{}-stop", self.id).into()), IconName::Square)
+                .title("Arrêter la réponse")
+                .size(IconButtonSize::Lg)
+                .on_click(move |_, window, cx| stop(window, cx))
+                .into_any_element()
+        } else if self.loading {
             div().size(m.control_h_lg).flex().items_center().justify_center().child(Spinner::new()).into_any_element()
         } else {
             IconButton::new(ElementId::Name(format!("{}-send", self.id).into()), IconName::Send)
@@ -85,6 +98,41 @@ impl RenderOnce for Composer {
             .child(div().flex_1().min_w_0().text_size(m.fs_md).children(field))
             .child(send);
         with_focus_mark(frame, focused, c.border_focus)
+    }
+}
+
+/// How far one step of the work has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// What the assistant is doing, or did, to answer: one short line a step.
+#[derive(IntoElement)]
+pub struct Activity {
+    steps: Vec<(SharedString, ActivityState)>,
+}
+
+impl Activity {
+    pub fn new(steps: impl IntoIterator<Item = (impl Into<SharedString>, ActivityState)>) -> Self {
+        Self { steps: steps.into_iter().map(|(label, state)| (label.into(), state)).collect() }
+    }
+}
+
+impl RenderOnce for Activity {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.ui();
+        let (c, m) = (theme.colors, theme.m);
+        col().gap(m.space_1).fs(m.fs_xs).text_color(c.text_muted).children(self.steps.into_iter().map(|(label, state)| {
+            let mark = match state {
+                ActivityState::Running => Spinner::new().into_any_element(),
+                ActivityState::Done => Icon::new(IconName::Check).sm().color(c.success).into_any_element(),
+                ActivityState::Failed => Icon::new(IconName::X).sm().color(c.text_subtle).into_any_element(),
+            };
+            row().gap(m.space_2).items_center().child(div().w(m.icon_md).flex().justify_center().child(mark)).child(label)
+        }))
     }
 }
 
