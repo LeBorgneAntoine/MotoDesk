@@ -87,6 +87,11 @@ pub enum Block {
         question: String,
         choices: Vec<String>,
     },
+    /// An invoice, a quote or a credit note, shown as it looks.
+    Document {
+        sale: String,
+        name: String,
+    },
     Columns {
         #[serde(deserialize_with = "known_columns")]
         columns: Vec<Vec<Block>>,

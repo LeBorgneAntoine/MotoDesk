@@ -4,7 +4,7 @@
 //! sample document: there is no picture of the page to keep up to date.
 
 mod editor;
-mod sheet;
+pub(crate) mod sheet;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

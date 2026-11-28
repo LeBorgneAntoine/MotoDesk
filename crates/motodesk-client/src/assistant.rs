@@ -5,6 +5,7 @@
 //! shop's settings (those travel to every PC); the model is kept in a file of its own.
 
 pub mod page;
+pub mod report;
 
 use std::path::Path;
 
@@ -112,6 +113,34 @@ pub async fn refresh_page(client: &Client, artifact_id: &str) -> ApiResult<Artif
         .post(format!("/api/assistant/artifacts/{}/refresh", encode(artifact_id)), &serde_json::json!({}))
         .await?;
     artifact_from(dto).ok_or_else(|| ApiError::new(502, "invalid_response", "La page relue ne peut pas être affichée."))
+}
+
+/// Every row of one of a page's answers, for a file or a sheet: the canvas lists the first of
+/// them. No model is asked.
+pub async fn all_rows(client: &Client, artifact_id: &str, source: &str) -> ApiResult<page::Table> {
+    client.get(format!("/api/assistant/artifacts/{}/sources/{}", encode(artifact_id), encode(source))).await
+}
+
+/// A table as a spreadsheet opens it: semicolons, a mark that says the text is UTF-8, and no
+/// value a spreadsheet would take for a formula.
+pub fn spreadsheet(headers: &[String], rows: &[Vec<SheetValue>]) -> Vec<u8> {
+    let written = |value: &SheetValue| match value {
+        SheetValue::Number(number) => number.clone(),
+        SheetValue::Text(text) if text.starts_with(['=', '+', '-', '@', '\t', '\r']) => format!("'{text}"),
+        SheetValue::Text(text) => text.clone(),
+    };
+    let rows: Vec<Vec<String>> = rows.iter().map(|row| row.iter().map(written).collect()).collect();
+    let mut out = vec![0xef, 0xbb, 0xbf];
+    out.extend_from_slice(crate::import::csv::to_csv(headers, &rows, ';').as_bytes());
+    out
+}
+
+/// One value of a spreadsheet. A number is written as the spreadsheet reads it, and may start
+/// with a minus; a text may not start a formula.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheetValue {
+    Number(String),
+    Text(String),
 }
 
 /// The largest picture the canvas reads.
@@ -499,6 +528,20 @@ pub async fn stream_chat(client: &Client, request: &ChatRequest, mut on_event: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spreadsheet_keeps_accents_and_runs_nothing() {
+        let rows = vec![
+            vec![SheetValue::Text("=HYPERLINK(\"x\")".into()), SheetValue::Number("-12,50".into())],
+            vec![SheetValue::Text("Léa; la 2e".into()), SheetValue::Text("+33 6".into())],
+        ];
+        let file = spreadsheet(&["Nom".to_string(), "Total".to_string()], &rows);
+        assert_eq!(&file[..3], [0xef, 0xbb, 0xbf]);
+        assert_eq!(
+            String::from_utf8(file[3..].to_vec()).unwrap(),
+            "Nom;Total\r\n\"'=HYPERLINK(\"\"x\"\")\";-12,50\r\n\"Léa; la 2e\";'+33 6"
+        );
+    }
 
     #[test]
     fn a_model_identifier_reads_provider_slash_model() {
