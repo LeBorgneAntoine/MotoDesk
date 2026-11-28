@@ -28,3 +28,14 @@ sqlx = { version = "0.8", default-features = false, features = [
     "uuid",
     "chrono",
 ] }
+
+# Debug builds, tests included: the code that stretches passwords is optimised all the same.
+# Argon2id (with its BLAKE2) and the SRP exchange (big integers) are many times slower
+# otherwise: a server test that signs in took up to 15 s, and those that join a PC spend that
+# time inside the few seconds one PC gives another to answer. Release builds are unaffected.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.num-bigint]
+opt-level = 3
