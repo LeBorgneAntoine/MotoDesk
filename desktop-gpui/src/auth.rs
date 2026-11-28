@@ -311,8 +311,8 @@ pub mod flows {
         }
     }
 
-    pub async fn sign_in_local(client: Client, username: String, password: String) -> ApiResult<SignedIn> {
-        let bundle = local_account::login(&client, &username, &password).await?;
+    pub async fn sign_in_local(client: Client, username: String, password: String, address: Option<String>) -> ApiResult<SignedIn> {
+        let bundle = local_account::login(&client, &username, &password, address.as_deref()).await?;
         client.set_tokens(Some(bundle.clone()));
         Ok(SignedIn::plain(bundle))
     }

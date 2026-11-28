@@ -1297,3 +1297,14 @@ async fn the_newest_documents_are_listed_and_older_ones_are_announced() {
     let (all, more) = sales::list_newest(&api, &ListSales::default(), 503).await.unwrap();
     assert_eq!((all.len(), more), (503, false));
 }
+
+#[tokio::test]
+async fn a_new_pc_can_be_told_where_the_network_is() {
+    let api = client().await;
+    let err = local_account::login(&api, "camille", "mot de passe admin", Some("127.0.0.1:9")).await.unwrap_err();
+    assert_eq!(err.code, "no_network");
+    assert!(err.message.contains("127.0.0.1:9") && err.message.contains("pare-feu"), "{}", err.message);
+
+    let err = local_account::login(&api, "camille", "mot de passe admin", Some("pas une adresse")).await.unwrap_err();
+    assert!(err.message.starts_with("Adresse illisible"), "{}", err.message);
+}

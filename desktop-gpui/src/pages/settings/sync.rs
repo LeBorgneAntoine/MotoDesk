@@ -71,7 +71,7 @@ pub struct SyncView {
 
 impl SyncView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let static_peers = TextModel::builder().placeholder("192.168.1.42:17300").multiline(4).build(window, cx);
+        let static_peers = TextModel::builder().placeholder("192.168.1.42").multiline(4).build(window, cx);
         let password = |window: &mut Window, cx: &mut Context<Self>| TextModel::builder().password().build(window, cx);
         let go_online = GoOnline {
             email: TextModel::builder().placeholder("vous@atelier.fr").build(window, cx),
@@ -477,8 +477,11 @@ impl Render for SyncView {
             .child(
                 col()
                     .gap(m.space_2)
-                    .child(Self::text("Une par ligne, au format hôte:port.", cx))
-                    .child(Textarea::new(&self.static_peers).mono()),
+                    .child(Self::text("Une par ligne, par exemple 192.168.1.42.", cx))
+                    .child(Textarea::new(&self.static_peers).mono())
+                    .when(!diagnostics.addresses.is_empty(), |this| {
+                        this.child(Self::text(format!("Adresse de ce poste, à saisir sur un autre : {}", diagnostics.addresses.join(", ")), cx))
+                    }),
             );
 
         page.child(self.state_card(&diagnostics, cx))

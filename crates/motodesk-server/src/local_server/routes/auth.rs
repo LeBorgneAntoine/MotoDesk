@@ -256,6 +256,9 @@ async fn local_setup(
 struct LocalLoginInput {
     username: String,
     password: String,
+    /// The address of a PC of the network, typed on a PC that has not found one by itself.
+    #[serde(default)]
+    address: Option<String>,
 }
 
 /// Sign in to the network. A PC that already belongs to it checks the account it holds; a PC
@@ -266,9 +269,13 @@ async fn local_login(
 ) -> LocalResult<Json<serde_json::Value>> {
     use crate::local_server::{local_accounts, mesh};
     if local_accounts::status(&state.db).await?.can_setup {
-        let candidates = mesh::join_candidates(&state).await;
-        let bundle =
-            mesh::join::join_network(&state, &input.username, &input.password, &candidates).await?;
+        let bundle = match input.address.as_deref().map(str::trim).filter(|address| !address.is_empty()) {
+            Some(address) => mesh::join::join_at(&state, &input.username, &input.password, address).await?,
+            None => {
+                let candidates = mesh::join_candidates(&state).await;
+                mesh::join::join_network(&state, &input.username, &input.password, &candidates).await?
+            }
+        };
         return Ok(Json(bundle));
     }
     Ok(Json(local_accounts::login(&state, &input.username, &input.password).await?))

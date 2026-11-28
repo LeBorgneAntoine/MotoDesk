@@ -130,6 +130,8 @@ pub struct LanPeer {
 #[serde(default)]
 pub struct Diagnostics {
     pub device_id: String,
+    /// This PC's addresses, to type on another that cannot find it.
+    pub addresses: Vec<String>,
     pub lan_peers: Vec<LanPeer>,
     pub pending_cloud_ops: i64,
     pub last_cloud_push_at: Option<String>,

@@ -112,6 +112,38 @@ async fn a_new_pc_joins_with_an_administrators_credentials_and_catches_up() {
     assert!(local_accounts::login(&b, "lea", "pas le bon").await.is_err());
 }
 
+/// A network where PCs do not find each other: the new one is given the address of one of them.
+#[tokio::test]
+async fn a_pc_joins_through_a_typed_address_and_keeps_it() {
+    let (a, peer_a, _) = network_of_one().await;
+    let b = shop().await;
+    let address = format!("127.0.0.1:{}", peer_a.port);
+    let kept = || async {
+        let (json,): (Option<String>,) =
+            sqlx::query_as("SELECT lan_peers_static FROM sync_state WHERE id = 1").fetch_one(&b.db).await.unwrap();
+        json.unwrap_or_default()
+    };
+
+    let unreadable = join::join_at(&b, "camille", "mot de passe admin", "le poste de l'atelier").await;
+    assert!(matches!(unreadable, Err(LocalError::BadRequest(_))), "{unreadable:?}");
+    // Nothing listens on port 9.
+    let silent = join::join_at(&b, "camille", "mot de passe admin", "127.0.0.1:9").await;
+    assert!(matches!(&silent, Err(LocalError::NoPeerAt(at)) if at == "127.0.0.1:9"), "{silent:?}");
+    // A PC that answers and refuses says why, not that nothing is there.
+    let wrong = join::join_at(&b, "camille", "un autre mot de passe", &address).await;
+    assert!(matches!(wrong, Err(LocalError::InvalidCredentials)), "{wrong:?}");
+    assert!(!kept().await.contains("127.0.0.1"), "an address is kept only once it has let the PC in");
+
+    join::join_at(&b, "camille", "mot de passe admin", &format!("  {address}  ")).await.expect("the PC joins");
+    assert_eq!(*b.company_id.read().await, *a.company_id.read().await);
+    assert_eq!(kept().await, serde_json::to_string(&[&address]).unwrap());
+    // Kept, it is a PC to talk to again after a restart.
+    assert!(mesh::join_candidates(&b).await.iter().any(|peer| peer.port == peer_a.port));
+    // Once, however it is written.
+    mesh::remember_address(&b, &mesh::peer_at("127.0.0.1".into(), peer_a.port)).await;
+    assert_eq!(kept().await, serde_json::to_string(&[&address]).unwrap());
+}
+
 #[tokio::test]
 async fn catching_up_again_brings_only_what_is_new() {
     let (a, peer_a, device) = network_of_one().await;

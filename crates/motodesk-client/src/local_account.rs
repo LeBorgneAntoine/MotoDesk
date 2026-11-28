@@ -72,11 +72,13 @@ pub async fn setup(client: &Client, payload: &SetupPayload) -> ApiResult<Session
     client.call(Method::POST, "/api/auth/local/setup").public().json(payload).send().await
 }
 
-pub async fn login(client: &Client, username: &str, password: &str) -> ApiResult<TokenBundle> {
+/// Sign in to the network, joining it first on a PC that has not. `address` is the one of a PC
+/// of the network, typed when this PC cannot find one by itself.
+pub async fn login(client: &Client, username: &str, password: &str, address: Option<&str>) -> ApiResult<TokenBundle> {
     client
         .call(Method::POST, "/api/auth/local/login")
         .public()
-        .json(&serde_json::json!({ "username": username, "password": password }))
+        .json(&serde_json::json!({ "username": username, "password": password, "address": address }))
         .send()
         .await
 }

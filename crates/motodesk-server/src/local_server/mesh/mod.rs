@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::state::SharedState;
+use crate::local_server::MESH_API_PORT;
 
 const SERVICE_TYPE: &str = "_motodesk._tcp.local.";
 const PEER_TTL: Duration = Duration::from_secs(60);
@@ -150,8 +151,8 @@ pub async fn join_candidates(state: &SharedState) -> Vec<PeerInfo> {
         .map(|(p, _)| p.clone())
         .collect();
     for raw in load_static_peers(&state.db).await {
-        if let Some((host, port)) = parse_host_port(&raw) {
-            out.push(PeerInfo { device_id: synth_static_id(&host, port), host, port });
+        if let Some((host, port)) = parse_address(&raw) {
+            out.push(peer_at(host, port));
         }
     }
     out
@@ -384,7 +385,7 @@ async fn prune_loop(state: SharedState) {
 
         // Reinsert static peers (synthesize a deterministic UUID per host:port).
         for raw in static_peers {
-            if let Some((host, port)) = parse_host_port(&raw) {
+            if let Some((host, port)) = parse_address(&raw) {
                 let synth_id = synth_static_id(&host, port);
                 let entry = PeerEntry {
                     info: PeerInfo {
@@ -404,11 +405,81 @@ async fn prune_loop(state: SharedState) {
     }
 }
 
-fn parse_host_port(raw: &str) -> Option<(String, u16)> {
+/// An address of another PC as a person writes it: "192.168.1.42", with or without a port.
+/// Without one, it is the port PCs talk to each other on.
+pub fn parse_address(raw: &str) -> Option<(String, u16)> {
     let raw = raw.trim();
-    let (host, port) = raw.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
+    let raw = raw.strip_prefix("http://").unwrap_or(raw).trim_end_matches('/');
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        (host, if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
+    } else if raw.matches(':').count() == 1 {
+        let (host, port) = raw.split_once(':')?;
+        (host, Some(port))
+    } else {
+        // No colon, or an IPv6 address written bare.
+        (raw, None)
+    };
+    let port = match port {
+        Some(port) => port.parse().ok().filter(|port| *port != 0)?,
+        None => MESH_API_PORT,
+    };
+    // It goes into a URL: nothing but what a host name or an address is made of.
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%')) {
+        return None;
+    }
     Some((host.to_string(), port))
+}
+
+/// The peer at an address typed by hand: nothing else is known of it.
+pub fn peer_at(host: String, port: u16) -> PeerInfo {
+    PeerInfo { device_id: synth_static_id(&host, port), host, port }
+}
+
+/// Add a PC to the addresses typed by hand, unless it is there already.
+pub async fn remember_address(state: &SharedState, peer: &PeerInfo) {
+    let stored: Option<(Option<String>,)> = sqlx::query_as("SELECT lan_peers_static FROM sync_state WHERE id = 1")
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let mut addresses: Vec<String> =
+        stored.and_then(|(json,)| json).and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
+    if addresses.iter().any(|known| parse_address(known).is_some_and(|(host, port)| host == peer.host && port == peer.port)) {
+        return;
+    }
+    let host = if peer.host.contains(':') { format!("[{}]", peer.host) } else { peer.host.clone() };
+    addresses.push(if peer.port == MESH_API_PORT { host } else { format!("{host}:{}", peer.port) });
+    let json = serde_json::to_string(&addresses).unwrap_or_else(|_| "[]".into());
+    if let Err(e) = sqlx::query("UPDATE sync_state SET lan_peers_static = $1 WHERE id = 1").bind(json).execute(&state.db).await {
+        tracing::warn!(error = %e, "could not keep the address of the PC that was joined");
+    }
+}
+
+/// The addresses another PC of the shop could reach this one at, the likeliest first: what is
+/// typed on a PC that cannot find this one by itself.
+pub fn lan_addresses() -> Vec<String> {
+    let all = if_addrs::get_if_addrs().unwrap_or_default();
+    shop_addresses(all.into_iter().filter_map(|interface| match interface.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        std::net::IpAddr::V6(_) => None,
+    }))
+}
+
+/// The private IPv4 addresses among `all`: 192.168 is what a shop's router hands out, while
+/// 172.16 to 172.31 is more often a virtual adapter's.
+fn shop_addresses(all: impl Iterator<Item = std::net::Ipv4Addr>) -> Vec<String> {
+    let mut private: Vec<_> = all.filter(std::net::Ipv4Addr::is_private).collect();
+    private.sort_by_key(|ip| {
+        let rank = match ip.octets()[0] {
+            192 => 0,
+            10 => 1,
+            _ => 2,
+        };
+        (rank, *ip)
+    });
+    private.dedup();
+    private.iter().map(ToString::to_string).collect()
 }
 
 fn synth_static_id(host: &str, port: u16) -> Uuid {
@@ -1169,5 +1240,29 @@ mod version_tests {
         for other in [None, Some("2"), Some("999"), Some("x")] {
             assert!(!speaks_our_version(other), "{other:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    #[test]
+    fn an_address_is_read_with_or_without_its_port() {
+        let read = |raw| parse_address(raw).map(|(host, port)| format!("{host} {port}"));
+        assert_eq!(read(" 192.168.1.42 ").as_deref(), Some("192.168.1.42 17301"));
+        assert_eq!(read("192.168.1.42:4000").as_deref(), Some("192.168.1.42 4000"));
+        assert_eq!(read("http://poste-atelier/").as_deref(), Some("poste-atelier 17301"));
+        assert_eq!(read("[fd00::2]:4000").as_deref(), Some("fd00::2 4000"));
+        assert_eq!(read("fd00::2").as_deref(), Some("fd00::2 17301"));
+        for unreadable in ["", "192.168.1.42:", "192.168.1.42:zéro", "192.168.1.42:0", "a b", "x@y", "hote/chemin", "[fd00::2]x"] {
+            assert_eq!(read(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn a_pc_gives_the_addresses_a_shop_network_uses_the_likeliest_first() {
+        let all = ["127.0.0.1", "172.20.0.1", "169.254.3.4", "10.0.0.8", "192.168.1.20", "8.8.8.8", "192.168.1.20"];
+        assert_eq!(shop_addresses(all.iter().map(|ip| ip.parse().unwrap())), ["192.168.1.20", "10.0.0.8", "172.20.0.1"]);
     }
 }
