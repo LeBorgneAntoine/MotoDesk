@@ -62,8 +62,12 @@ jobs:
         shell: bash
         run: cargo run -p motodesk-release -- notes "${GITHUB_REF_NAME#v}" CHANGELOG.md release-notes.md
 
+      # Databases of the tests go to the work disk, not the system disk (see ci.yml).
       - name: Tests
         run: cargo test --workspace
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
 
       # Pinned: the installer's options the application relies on (/P /R /NS) are this version's.
       - name: Packaging tool
