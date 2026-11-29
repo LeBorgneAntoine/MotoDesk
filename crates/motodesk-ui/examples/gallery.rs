@@ -486,6 +486,7 @@ impl Gallery {
                             .child(Icon::new(IconName::Users).sm())
                             .child(Icon::new(IconName::Wrench))
                             .child(Icon::new(IconName::Package).lg())
+                            .child(Icon::new(VEHICLE_ICON).lg())
                             .child(Icon::new(IconName::Receipt).xl())
                             .child(Icon::new(IconName::CircleAlert).lg().color(c.danger))
                             .child(Icon::new(IconName::CircleCheck).lg().color(c.success))

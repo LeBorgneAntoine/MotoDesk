@@ -7,6 +7,11 @@ use crate::theme::Themed;
 /// Every Lucide icon, by name: `IconName::Users`, `IconName::Trash2`, ...
 pub use gpui_kit::assets::IconName;
 
+/// "A vehicle", whatever its kind: motorbike, bicycle, scooter, car. A wheel, drawn for Motodesk
+/// (`assets/icons/car.svg`): the catalogue has each of them and nothing that stands for all. The
+/// kit's file takes the place of the catalogue's `Car`, so name this constant and not the variant.
+pub const VEHICLE_ICON: IconName = IconName::Car;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IconSize {
     /// 14px: inside tags, table cells, small buttons.
@@ -74,5 +79,19 @@ impl RenderOnce for Icon {
         });
         let color = self.color.unwrap_or(window.text_style().color);
         svg().path(self.name.path()).flex_none().size(size).text_color(color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource;
+
+    use super::*;
+    use crate::Assets;
+
+    #[test]
+    fn a_vehicle_is_drawn_as_the_kits_wheel_not_the_catalogues_car() {
+        let file = Assets.load(&VEHICLE_ICON.path()).unwrap().expect("the icon ships");
+        assert!(String::from_utf8_lossy(&file).contains("Motodesk's \"vehicle\""), "{}", VEHICLE_ICON.path());
     }
 }

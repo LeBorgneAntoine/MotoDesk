@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <!-- Motodesk's "vehicle": a wheel. It takes the place of the catalogue's car (see components/icon.rs). -->
+  <circle cx="12" cy="12" r="10"/>
+  <circle cx="12" cy="12" r="6.5"/>
+  <circle cx="12" cy="12" r="1.5"/>
+  <path d="M12 10.5v-5 M13.43 11.54l4.75-1.55 M12.88 13.21l2.94 4.05 M11.12 13.21l-2.94 4.05 M10.57 11.54L5.82 9.99"/>
+</svg>

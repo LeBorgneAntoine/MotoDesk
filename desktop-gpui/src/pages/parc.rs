@@ -205,7 +205,7 @@ impl ParcPage {
         let form = VehicleForm::new(None, window, cx).starting_in_stock(cx);
         form.focus(window, cx);
         self.vehicle_form = Some(form);
-        let layer = PanelLayer::new(VEHICLE, NEW, "Nouveau stock").icon(IconName::Car);
+        let layer = PanelLayer::new(VEHICLE, NEW, "Nouveau stock").icon(VEHICLE_ICON);
         self.update_panels(cx, |stack| {
             stack.close_all();
             stack.open(layer);
@@ -215,7 +215,7 @@ impl ParcPage {
     fn open_vehicle(&mut self, vehicle: Vehicle, cx: &mut Context<Self>) {
         let layer =
             PanelLayer::new(VEHICLE, vehicle.id.clone(), format_vehicle_label(&vehicle.make, &vehicle.model, vehicle.year))
-                .icon(IconName::Car);
+                .icon(VEHICLE_ICON);
         self.current = Some(vehicle);
         self.mode = Mode::View;
         self.vehicle_form = None;
@@ -489,7 +489,7 @@ impl ParcPage {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_filter(kind, cx)))
         };
         FilterRail::new("parc-rail", "Parc")
-            .child(choice("parc-all", "Tous", IconName::Car, None, self.vehicles.len()))
+            .child(choice("parc-all", "Tous", VEHICLE_ICON, None, self.vehicles.len()))
             .child(choice(
                 "parc-moto",
                 VehicleType::Moto.label(),
@@ -527,7 +527,7 @@ impl ParcPage {
         }
         if self.shown.is_empty() {
             return StateView::empty()
-                .icon(IconName::Car)
+                .icon(VEHICLE_ICON)
                 .title("Aucun véhicule en stock")
                 .body("Les motos et cycles à vendre (VN/VO) apparaissent ici. Une reprise à la caisse les ajoute automatiquement.")
                 .action("Ajouter un véhicule", cx.listener(|this, _, window, cx| this.open_create(window, cx)))
@@ -684,7 +684,7 @@ impl Render for ParcPage {
                     .min_w_0()
                     .child(
                         PageToolbar::new("Parc VN/VO")
-                            .icon(IconName::Car)
+                            .icon(VEHICLE_ICON)
                             .meta(format!("{shown} véhicule{}", if shown > 1 { "s" } else { "" }))
                             .trailing(SearchField::new(&self.search))
                             .trailing(Button::new("parc-new").primary().icon(IconName::Plus).label("Nouveau").on_click(

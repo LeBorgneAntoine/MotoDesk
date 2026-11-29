@@ -48,7 +48,7 @@ const MODULES: [(&str, &str, IconName, bool); 13] = [
     ("assistant", "Assistant", IconName::Sparkles, false),
     ("clients", "Clients & Véhicules", IconName::Users, false),
     ("atelier", "L'Atelier", IconName::Wrench, false),
-    ("parc", "Parc VN/VO", IconName::Car, false),
+    ("parc", "Parc VN/VO", VEHICLE_ICON, false),
     ("stock", "Inventaire", IconName::Package, false),
     ("sales", "Ventes", IconName::ShoppingCart, false),
     ("billing", "Comptabilité", IconName::Scale, false),
