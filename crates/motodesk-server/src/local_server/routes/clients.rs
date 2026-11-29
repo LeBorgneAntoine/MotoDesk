@@ -1177,6 +1177,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trade_in_sorted_into_an_unknown_category_saves_nothing() {
+        let state = shop().await;
+        let (_, Json(buyer)) = create(State(state.clone()), Json(client_input("Martin"))).await.unwrap();
+        let (_, Json(stock)) = create_stock_vehicle(
+            State(state.clone()),
+            Json(VehicleBody { is_stock: Some(true), selling_price_ttc_cents: Some(120_000), ..vehicle_body() }),
+        )
+        .await
+        .unwrap();
+
+        let refused = sell_stock_vehicle(
+            State(state.clone()),
+            Path(Uuid::parse_str(stock["id"].as_str().unwrap()).unwrap()),
+            Json(SellBody {
+                client_id: buyer["id"].as_str().unwrap().to_string(),
+                vat_rate_bp: Some(2_000),
+                reprise: Some(RepriseBody {
+                    make: "Honda".into(),
+                    model: "CBF".into(),
+                    vehicle_type: Some("fusee".into()),
+                    vin_or_serial: Some("VINREPRISE".into()),
+                    plate_number: None,
+                    purchase_price_ht_cents: 40_000,
+                    selling_price_ttc_cents: None,
+                    vat_rate_bp: Some(2_000),
+                    year: None,
+                }),
+            }),
+        )
+        .await;
+        assert!(matches!(refused, Err(LocalError::BadRequest(_))));
+
+        let (vehicles, sales): (i64, i64) =
+            sqlx::query_as("SELECT (SELECT COUNT(*) FROM vehicles), (SELECT COUNT(*) FROM sales)")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!((vehicles, sales), (1, 0), "neither the bike taken in exchange nor the invoice");
+    }
+
+    #[tokio::test]
     async fn deleting_a_customer_detaches_their_vehicles() {
         let state = shop().await;
         let (_, Json(owner)) = create(State(state.clone()), Json(client_input("Martin"))).await.unwrap();
