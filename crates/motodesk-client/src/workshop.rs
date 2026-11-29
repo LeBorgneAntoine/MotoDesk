@@ -169,9 +169,21 @@ pub struct InvoicedSale {
     pub refreshed_from_order: bool,
 }
 
+/// Orders asked for at a time: the most the service gives in one answer.
+const BOARD_BATCH: usize = 2_000;
+
 /// The board: every open order and the recently invoiced ones, without the imported history.
 pub async fn list_board(client: &Client) -> ApiResult<Vec<WorkshopOrder>> {
-    client.get("/api/workshop-orders?board=true").await
+    let mut all: Vec<WorkshopOrder> = Vec::new();
+    loop {
+        let found: Vec<WorkshopOrder> =
+            client.get(format!("/api/workshop-orders?board=true&limit={BOARD_BATCH}&offset={}", all.len())).await?;
+        let last = found.len() < BOARD_BATCH;
+        all.extend(found);
+        if last {
+            return Ok(all);
+        }
+    }
 }
 
 /// The repair orders of one customer, the latest first.

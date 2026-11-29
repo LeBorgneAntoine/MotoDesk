@@ -251,11 +251,24 @@ pub async fn delete_vehicle(api: &Api, vehicle_id: &str) -> ApiResult<()> {
 
 // ---- stock vehicles (Parc VN/VO) ------------------------------------------------------------
 
-/// The vehicles for sale, optionally narrowed by VIN, plate or make.
+/// Vehicles asked for at a time: the most the service gives in one answer.
+const STOCK_BATCH: usize = 2_000;
+
+/// Every vehicle for sale, however many there are, optionally narrowed by VIN, plate or make.
+/// The screen counts them by category: it must not stop at a first page.
 pub async fn list_stock_vehicles(api: &Api, q: &str) -> ApiResult<Vec<Vehicle>> {
     let q = q.trim();
     let search = if q.is_empty() { String::new() } else { format!("&q={}", encode(q)) };
-    api.get(format!("/api/vehicles?is_stock=true{search}")).await
+    let mut all: Vec<Vehicle> = Vec::new();
+    loop {
+        let found: Vec<Vehicle> =
+            api.get(format!("/api/vehicles?is_stock=true{search}&limit={STOCK_BATCH}&offset={}", all.len())).await?;
+        let last = found.len() < STOCK_BATCH;
+        all.extend(found);
+        if last {
+            return Ok(all);
+        }
+    }
 }
 
 /// Add a vehicle to the stock. It has no owner until it is sold.

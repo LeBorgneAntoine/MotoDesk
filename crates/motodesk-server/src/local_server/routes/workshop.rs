@@ -107,6 +107,7 @@ struct ListQuery {
     /// The Kanban board: every open order, plus the recently invoiced ones.
     board: Option<bool>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,14 +251,16 @@ async fn list(
         ORDER BY
           CASE WHEN $3 = 1 AND w.status != 'invoiced' THEN 0 ELSE 1 END,
           CASE WHEN $3 = 1 AND w.status != 'invoiced' THEN COALESCE(w.promised_at, w.updated_at) END ASC,
-          w.updated_at DESC
-        LIMIT $4
+          w.updated_at DESC,
+          w.id
+        LIMIT $4 OFFSET $5
         "#,
     )
     .bind(status)
     .bind(q.client_id.as_deref())
     .bind(i64::from(board))
     .bind(limit)
+    .bind(q.offset.unwrap_or(0).max(0))
     .fetch_all(&state.db)
     .await?;
     let items: Vec<Value> = rows.into_iter().map(row_json).collect();

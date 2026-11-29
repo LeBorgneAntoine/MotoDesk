@@ -157,6 +157,11 @@ pub async fn mend_announcements(state: &SharedState) {
     sqlx::query("DROP TRIGGER test_no_announcement").execute(&state.db).await.unwrap();
 }
 
+/// Run a statement on the shop's database: to set up more than the screens could in a test.
+pub async fn execute(state: &SharedState, sql: &str) {
+    sqlx::query(sql).execute(&state.db).await.unwrap();
+}
+
 /// How many changes have been announced.
 pub async fn announcements(state: &SharedState) -> i64 {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM change_log").fetch_one(&state.db).await.unwrap();
