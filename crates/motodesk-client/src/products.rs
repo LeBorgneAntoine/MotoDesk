@@ -94,13 +94,6 @@ impl Unit {
     }
 }
 
-/// (value, label) of the vehicle kinds a product can be.
-pub const VEHICLE_TYPES: [(&str, &str); 3] = [("moto", "Moto"), ("bicycle", "Vélo"), ("electric", "Électrique")];
-
-pub fn vehicle_type_label(value: &str) -> &str {
-    VEHICLE_TYPES.iter().find(|(v, _)| *v == value).map(|(_, label)| *label).unwrap_or(value)
-}
-
 /// The catalogue as a shop that charges no VAT sells it: the price asked stays, with no tax in it.
 /// For the lines of new documents only; the products keep the rate written on them.
 pub fn without_vat(catalogue: &mut [ProductListItem]) {

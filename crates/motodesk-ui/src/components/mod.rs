@@ -9,6 +9,7 @@ mod controls;
 mod data;
 mod document;
 mod icon;
+mod icon_picker;
 mod layout;
 mod logo;
 mod menu;
@@ -38,6 +39,7 @@ pub use data::{
 };
 pub use document::{PageShape, PageView};
 pub use icon::{Icon, IconName, IconSize, VEHICLE_ICON};
+pub use icon_picker::{IconChoice, IconPicker};
 pub use layout::{FilterRail, PageToolbar, Sidebar, SidebarItem, SplitPane, StatusBar, StatusBarButton, TitleBar};
 pub use logo::Logo;
 pub use menu::{MenuEntry, MenuGroup, MenuStrip, pressed_shortcut, typing_in_a_field, with_context_menu};

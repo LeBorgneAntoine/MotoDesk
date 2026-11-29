@@ -487,6 +487,16 @@ impl Gallery {
                             .child(Icon::new(IconName::Wrench))
                             .child(Icon::new(IconName::Package).lg())
                             .child(Icon::new(VEHICLE_ICON).lg())
+                            .child(IconPicker::new(
+                                "gallery-icons",
+                                vec![
+                                    IconChoice::new("motorbike", IconName::Motorbike, "Moto"),
+                                    IconChoice::new("bike", IconName::Bike, "Vélo"),
+                                    IconChoice::new("scooter", IconName::Scooter, "Scooter"),
+                                ],
+                                "bike",
+                                |_, _, _| {},
+                            ))
                             .child(Icon::new(IconName::Receipt).xl())
                             .child(Icon::new(IconName::CircleAlert).lg().color(c.danger))
                             .child(Icon::new(IconName::CircleCheck).lg().color(c.success))

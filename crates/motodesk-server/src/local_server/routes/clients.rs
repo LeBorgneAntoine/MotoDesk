@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::local_server::credit;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::routes::sales::{self, LineInputBody, SaleInput};
+use crate::local_server::routes::vehicle_categories;
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log::{self, field_meta_for_patch};
 use crate::local_server::validate;
@@ -159,6 +160,8 @@ async fn insert_vehicle_in(
     force_stock: bool,
 ) -> LocalResult<Value> {
     let body = &validated_vehicle(body, true)?;
+    // Here, so that a bike taken in exchange is held to it as well.
+    vehicle_categories::check(&mut **tx, &body.vehicle_type).await?;
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let is_stock = if force_stock {
@@ -353,7 +356,6 @@ fn validated_client(b: ClientInput) -> LocalResult<ClientInput> {
 /// mandatory; an update that sends them must not blank them.
 fn validated_vehicle(b: &VehicleBody, creating: bool) -> LocalResult<VehicleBody> {
     let this_year = i64::from(Utc::now().year());
-    validate::one_of("Type de véhicule", &b.vehicle_type, validate::VEHICLE_TYPES)?;
     validate::one_of("Unité de kilométrage", &b.odometer_unit, validate::ODOMETER_UNITS)?;
     let name = |field: &str, v: &Option<String>| -> LocalResult<Option<String>> {
         match v {
@@ -799,6 +801,7 @@ async fn update_vehicle(
 ) -> LocalResult<Json<Value>> {
     ensure_vehicle_exists(&state, id).await?;
     let body = validated_vehicle(&body, false)?;
+    vehicle_categories::check(&state.db, &body.vehicle_type).await?;
     // Handing a bike to another customer is a deliberate act: the target must exist.
     if let Some(new_owner) = body.client_id.as_deref() {
         let owner = Uuid::parse_str(new_owner)

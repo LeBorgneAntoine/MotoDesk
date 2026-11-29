@@ -5,7 +5,7 @@
 //! it closes.
 
 use motodesk_client::products::{
-    Category, CategoryInput, Product, ProductInput, Unit, VAT_PRESETS, VEHICLE_TYPES, VariantAttr, VariantInput,
+    Category, CategoryInput, Product, ProductInput, Unit, VAT_PRESETS, VariantAttr, VariantInput,
     sanitize_variant_attrs, variant_product_name,
 };
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
@@ -14,6 +14,7 @@ use motodesk_ui::*;
 
 use super::StockPage;
 use crate::format::{cents_to_text, euros_to_cents};
+use crate::vehicle_categories;
 
 /// The value of "nothing chosen" in a list.
 const NONE: &str = "-";
@@ -181,7 +182,9 @@ impl ProductForm {
             vat_options.push(SelectOption::new(vat_bp.to_string(), label));
         }
         let mut vehicle_options = vec![SelectOption::new(NONE, "— Non précisé —")];
-        vehicle_options.extend(VEHICLE_TYPES.iter().map(|(value, label)| SelectOption::new(*value, *label)));
+        vehicle_options.extend(
+            vehicle_categories::all(cx).into_iter().map(|category| SelectOption::new(category.key, category.label)),
+        );
         let odometer_options = vec![
             SelectOption::new(NONE, "— Non précisé —"),
             SelectOption::new("km", "km"),

@@ -54,24 +54,32 @@ pub struct Client {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VehicleType {
-    #[default]
-    Moto,
-    Bicycle,
-    Electric,
+/// The key of the category a vehicle is sorted into (see [`crate::vehicle_categories`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct VehicleType(pub String);
+
+impl Default for VehicleType {
+    fn default() -> Self {
+        Self::moto()
+    }
 }
 
 impl VehicleType {
-    pub const ALL: [VehicleType; 3] = [VehicleType::Moto, VehicleType::Bicycle, VehicleType::Electric];
+    pub fn moto() -> Self {
+        Self("moto".into())
+    }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            VehicleType::Moto => "Moto",
-            VehicleType::Bicycle => "Vélo",
-            VehicleType::Electric => "Électrique",
-        }
+    pub fn bicycle() -> Self {
+        Self("bicycle".into())
+    }
+
+    pub fn electric() -> Self {
+        Self("electric".into())
+    }
+
+    pub fn key(&self) -> &str {
+        &self.0
     }
 }
 

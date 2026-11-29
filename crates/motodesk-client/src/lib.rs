@@ -40,6 +40,7 @@ pub mod token_store;
 pub mod transport;
 pub mod types;
 pub mod updates;
+pub mod vehicle_categories;
 pub mod workshop;
 
 pub use cloud::Cloud;

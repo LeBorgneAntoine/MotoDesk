@@ -24,6 +24,7 @@ mod printing;
 mod router;
 mod shell;
 mod updates;
+mod vehicle_categories;
 
 use std::path::PathBuf;
 
@@ -126,6 +127,7 @@ fn main() {
         updates::UpdateState::init(&pos_dir.clone().unwrap_or_default(), cx);
         notices::NoticesState::init(&pos_dir.clone().unwrap_or_default(), cx);
         notifications::init(from_service, cx);
+        vehicle_categories::VehicleCategories::init(cx);
 
         // Started by the Windows session: stay out of the way until the user asks.
         let hidden = background::SUPPORTED && background::started_in_background();

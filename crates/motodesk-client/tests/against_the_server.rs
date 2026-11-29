@@ -17,6 +17,7 @@ use motodesk_client::shared::{self, Visibility};
 use motodesk_client::sales::{self, DraftStatus, ListQuery as ListSales, PaymentInput, SaleInput, SaleLineInput};
 use motodesk_client::stock::{self, MovementInput, SupplierInput};
 use motodesk_client::workshop::{NewOrder, OrderEdit, Step, WorkshopLineInput};
+use motodesk_client::vehicle_categories;
 use motodesk_client::{
     accounting, auth, background, backup, company, dashboard, data, fiscal, local_account, network, recovery, settings, sync, workshop, Client, Cloud, Local,
     TokenStore,
@@ -76,7 +77,7 @@ async fn a_customer_and_a_vehicle_go_through_their_whole_life() {
         &api,
         &created.id,
         &VehicleInput {
-            vehicle_type: VehicleType::Moto,
+            vehicle_type: VehicleType::moto(),
             make: "Honda".into(),
             model: "CB 500".into(),
             year: Some(2019),
@@ -97,7 +98,7 @@ async fn a_customer_and_a_vehicle_go_through_their_whole_life() {
     let renamed = clients::update_vehicle(
         &api,
         &vehicle.id,
-        &VehicleInput { vehicle_type: VehicleType::Moto, make: "Honda".into(), model: "CB 500 F".into(), ..Default::default() },
+        &VehicleInput { vehicle_type: VehicleType::moto(), make: "Honda".into(), model: "CB 500 F".into(), ..Default::default() },
     )
     .await
     .unwrap();
@@ -140,7 +141,7 @@ async fn a_stock_vehicle_is_listed_then_sold_with_a_trade_in() {
     let bike = clients::create_stock_vehicle(
         &api,
         &VehicleInput {
-            vehicle_type: VehicleType::Moto,
+            vehicle_type: VehicleType::moto(),
             make: "Yamaha".into(),
             model: "MT-07".into(),
             vin_or_serial: Some("JYARM321000012345".into()),
@@ -199,7 +200,7 @@ async fn the_home_screen_counts_the_shop_and_lists_its_last_documents() {
     let bike = clients::create_stock_vehicle(
         &api,
         &VehicleInput {
-            vehicle_type: VehicleType::Moto,
+            vehicle_type: VehicleType::moto(),
             make: "Yamaha".into(),
             model: "MT-07".into(),
             selling_price_ttc_cents: Some(720_000),
@@ -1243,7 +1244,7 @@ async fn a_business_without_vat_cannot_charge_it() {
     let bike = clients::create_stock_vehicle(
         &api,
         &VehicleInput {
-            vehicle_type: VehicleType::Moto,
+            vehicle_type: VehicleType::moto(),
             make: "Yamaha".into(),
             model: "MT-07".into(),
             selling_price_ttc_cents: Some(720_000),
@@ -1311,4 +1312,38 @@ async fn a_new_pc_can_be_told_where_the_network_is() {
 
     let err = local_account::login(&api, "camille", "mot de passe admin", Some("pas une adresse")).await.unwrap_err();
     assert!(err.message.starts_with("Adresse illisible"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn vehicle_categories_are_edited_and_one_in_use_stays() {
+    let (api, _) = local_network().await;
+    let first = vehicle_categories::list(&api).await.unwrap();
+    assert_eq!(first, vehicle_categories::defaults(), "what a shop starts with");
+
+    let added = vehicle_categories::create(&api, "  Quad  électrique ", "tractor").await.unwrap();
+    let quad = added.last().unwrap().clone();
+    assert_eq!((quad.key.as_str(), quad.label.as_str(), quad.icon.as_str(), quad.used), ("quad-electrique", "Quad électrique", "tractor", 0));
+
+    // Told apart by name, drawn with a known icon.
+    let err = vehicle_categories::create(&api, "moto", "bike").await.unwrap_err();
+    assert!(err.message.contains("porte déjà ce nom"), "{}", err.message);
+    assert!(vehicle_categories::create(&api, "Bateau", "ancre").await.is_err());
+    assert!(vehicle_categories::create(&api, "   ", "bike").await.is_err());
+
+    // A vehicle can be of it, and of nothing the shop does not have.
+    let bike = |kind: &str| VehicleInput { vehicle_type: VehicleType(kind.into()), make: "CFMoto".into(), model: "CForce".into(), ..Default::default() };
+    let made = clients::create_stock_vehicle(&api, &bike(&quad.key)).await.unwrap();
+    let err = clients::create_stock_vehicle(&api, &bike("fusee")).await.unwrap_err();
+    assert!(err.message.contains("Type de véhicule inconnu"), "{}", err.message);
+
+    // Renamed, it keeps its vehicles; in use, it stays.
+    let renamed = vehicle_categories::update(&api, &quad.key, "Quad", "truck").await.unwrap();
+    let quad_now = renamed.iter().find(|category| category.key == quad.key).unwrap();
+    assert_eq!((quad_now.label.as_str(), quad_now.icon.as_str(), quad_now.used), ("Quad", "truck", 1));
+    let err = vehicle_categories::delete(&api, &quad.key).await.unwrap_err();
+    assert!(err.message.contains("utilisée par 1"), "{}", err.message);
+
+    clients::delete_vehicle(&api, &made.id).await.unwrap();
+    vehicle_categories::delete(&api, &quad.key).await.unwrap();
+    assert_eq!(vehicle_categories::list(&api).await.unwrap().len(), 3);
 }

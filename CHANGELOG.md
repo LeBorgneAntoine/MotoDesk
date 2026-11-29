@@ -12,6 +12,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
+- Catégories de véhicules modifiables : dans Parc VN/VO, un administrateur ajoute, renomme et choisit l'icône de chaque catégorie (Moto, Vélo et Électrique au départ) ; les fiches véhicule et produit proposent la même liste. Une roue remplace la voiture comme icône des véhicules.
 - Assistant : posez une question sur l'atelier (« les clients qui ont payé plus de 300 € ce mois-ci ») et le canevas affiche indicateurs et tableau, remplis depuis vos données (clients, paiements, ventes). Avant le premier message, un administrateur choisit ce qui peut être envoyé : en mode protégé, noms et coordonnées sont remplacés par des repères et restent sur le poste. Sous chaque réponse, « Ce qui a été envoyé » et son coût ; une réponse en cours s'arrête d'un bouton.
 - Assistant : tout l'atelier est consultable (véhicules, stock, lignes de vente, atelier, fournisseurs, fichiers partagés), avec graphiques, fiches, chronologies et images. Les tableaux se trient et se filtrent, un clic sur une ligne ouvre la fiche, et « Actualiser » relit les chiffres sans interroger le modèle.
 - Assistant : toute page s'enregistre en PDF ou s'imprime, tout tableau s'exporte en CSV pour Excel, un texte se copie, et une facture ou un devis s'affiche en aperçu.

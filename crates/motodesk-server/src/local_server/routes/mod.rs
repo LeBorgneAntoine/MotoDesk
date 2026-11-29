@@ -19,6 +19,7 @@ pub mod sales;
 pub mod shared;
 pub mod stock;
 pub mod sync;
+pub mod vehicle_categories;
 pub mod workshop;
 
 use axum::{middleware, Router};
@@ -53,6 +54,7 @@ pub fn business_router(state: SharedState) -> Router<SharedState> {
         .merge(dashboard::router())
         .merge(workshop::router())
         .merge(stock::router())
+        .merge(vehicle_categories::router())
         .merge(assistant::router())
         .layer(middleware::from_fn_with_state(
             state,

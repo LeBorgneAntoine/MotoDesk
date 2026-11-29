@@ -25,13 +25,13 @@ const FIRST: [&str; 12] =
 const LAST: [&str; 11] = [
     "Martin", "Le Gall", "Dubois", "Garçon", "Bernard", "Kervella", "Moreau", "Guégan", "Petit", "Le Bihan", "Robert",
 ];
-const BIKES: [(&str, &str, VehicleType); 6] = [
-    ("Honda", "CB 500 F", VehicleType::Moto),
-    ("Yamaha", "MT-07", VehicleType::Moto),
-    ("Peugeot", "Kisbee 50", VehicleType::Moto),
-    ("Trek", "Marlin 7", VehicleType::Bicycle),
-    ("Super Soco", "TC Max", VehicleType::Electric),
-    ("Kawasaki", "Z650", VehicleType::Moto),
+const BIKES: [(&str, &str, &str); 6] = [
+    ("Honda", "CB 500 F", "moto"),
+    ("Yamaha", "MT-07", "moto"),
+    ("Peugeot", "Kisbee 50", "moto"),
+    ("Trek", "Marlin 7", "bicycle"),
+    ("Super Soco", "TC Max", "electric"),
+    ("Kawasaki", "Z650", "moto"),
 ];
 
 fn main() {
@@ -112,12 +112,12 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
                 &client,
                 &created.id,
                 &VehicleInput {
-                    vehicle_type: kind,
+                    vehicle_type: VehicleType(kind.into()),
                     make: make.into(),
                     model: model.into(),
                     year: Some(2014 + ((i + v) % 11) as i32),
-                    cylinder_capacity: (kind == VehicleType::Moto).then_some(500),
-                    plate_number: (kind != VehicleType::Bicycle)
+                    cylinder_capacity: (kind == "moto").then_some(500),
+                    plate_number: (kind != "bicycle")
                         .then(|| format!("{}{}-{:03}-{}{}", (b'A' + (i % 26) as u8) as char, (b'A' + (v % 26) as u8) as char, 100 + (i * 3 + v) % 900, (b'A' + ((i / 3) % 26) as u8) as char, (b'A' + ((i + v) % 26) as u8) as char)),
                     odometer_value: Some(((i * 731 + v * 97) % 48_000) as i64),
                     odometer_unit: Some(OdometerUnit::Km),
@@ -139,13 +139,13 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
         clients::create_stock_vehicle(
             &client,
             &VehicleInput {
-                vehicle_type: kind,
+                vehicle_type: VehicleType(kind.into()),
                 make: make.into(),
                 model: model.into(),
                 year: Some(2018 + (i % 8) as i32),
-                cylinder_capacity: (kind == VehicleType::Moto).then_some(650),
+                cylinder_capacity: (kind == "moto").then_some(650),
                 vin_or_serial: (i % 5 != 3).then(|| format!("JH2PC40A{:02}M{:06}", i, 100_123 + i * 7919)),
-                plate_number: (i % 3 == 0 && kind != VehicleType::Bicycle).then(|| format!("G{}-{:03}-VO", (b'A' + i as u8) as char, 210 + i * 31)),
+                plate_number: (i % 3 == 0 && kind != "bicycle").then(|| format!("G{}-{:03}-VO", (b'A' + i as u8) as char, 210 + i * 31)),
                 odometer_value: Some(((i * 4_211) % 36_000) as i64),
                 odometer_unit: Some(OdometerUnit::Km),
                 purchase_price_ht_cents: (i % 6 != 5).then_some(buy),
