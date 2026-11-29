@@ -6,18 +6,15 @@ use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
 use crate::format::{self, cents_to_text, euros_to_cents};
+use crate::vehicle_categories;
 
-pub fn vehicle_icon(kind: VehicleType) -> IconName {
-    match kind {
-        VehicleType::Bicycle => IconName::Bike,
-        VehicleType::Electric => IconName::Zap,
-        VehicleType::Moto => IconName::Wrench,
-    }
+pub fn vehicle_icon(kind: &VehicleType, cx: &App) -> IconName {
+    vehicle_categories::icon(kind.key(), cx)
 }
 
 /// "Moto · AB-123-CD · 12 500 km", and the price of a vehicle for sale.
-pub fn vehicle_meta(vehicle: &Vehicle) -> String {
-    let mut bits = vec![vehicle.vehicle_type.label().to_string()];
+pub fn vehicle_meta(vehicle: &Vehicle, cx: &App) -> String {
+    let mut bits = vec![vehicle_categories::label(vehicle.vehicle_type.key(), cx)];
     if let Some(plate) = vehicle.plate_number.as_ref().filter(|p| !p.is_empty()) {
         bits.push(plate.clone());
     }
@@ -29,9 +26,9 @@ pub fn vehicle_meta(vehicle: &Vehicle) -> String {
 }
 
 /// The body of a vehicle's detail panel: identification, prices of a stock vehicle, notes.
-pub fn sections(panel: Panel, vehicle: &Vehicle) -> Panel {
+pub fn sections(panel: Panel, vehicle: &Vehicle, cx: &App) -> Panel {
     let identity = InfoList::new(vec![
-        InfoItem::new("Type", Some(vehicle.vehicle_type.label())),
+        InfoItem::new("Type", Some(vehicle_categories::label(vehicle.vehicle_type.key(), cx))),
         InfoItem::new("Plaque", vehicle.plate_number.clone()).mono(),
         InfoItem::new("Année", vehicle.year.map(|y| y.to_string())),
         InfoItem::new("Cylindrée", vehicle.cylinder_capacity.filter(|c| *c > 0).map(|c| format!("{c} cm³"))),
@@ -96,20 +93,27 @@ pub struct VehicleForm {
     _subscriptions: Vec<Subscription>,
 }
 
-fn type_value(kind: VehicleType) -> &'static str {
-    match kind {
-        VehicleType::Moto => "moto",
-        VehicleType::Bicycle => "bicycle",
-        VehicleType::Electric => "electric",
-    }
-}
-
 fn unit_value(unit: OdometerUnit) -> &'static str {
     match unit {
         OdometerUnit::Km => "km",
         OdometerUnit::Miles => "miles",
         OdometerUnit::Hours => "hours",
     }
+}
+
+/// The list of categories, on the vehicle's own. A new vehicle takes the first; one whose
+/// category this PC does not know yet keeps it, shown by its key.
+fn type_select(current: Option<&str>, window: &mut Window, cx: &mut App) -> SelectModel {
+    let categories = vehicle_categories::all(cx);
+    let mut options: Vec<SelectOption> =
+        categories.iter().map(|category| SelectOption::new(category.key.clone(), category.label.clone())).collect();
+    let selected = current.map(str::to_string).or_else(|| categories.first().map(|category| category.key.clone()));
+    if let Some(key) = selected.as_deref()
+        && !categories.iter().any(|category| category.key == key)
+    {
+        options.push(SelectOption::new(key.to_string(), key.to_string()));
+    }
+    SelectModel::new(options, selected.as_deref(), window, cx)
 }
 
 fn to_int(text: &str) -> Option<i32> {
@@ -126,12 +130,7 @@ impl VehicleForm {
         let v = initial;
         let number = |n: Option<i64>| n.map(|n| n.to_string()).unwrap_or_default();
         let mut form = Self {
-            vehicle_type: SelectModel::new(
-                VehicleType::ALL.iter().map(|t| SelectOption::new(type_value(*t), t.label())).collect(),
-                Some(type_value(v.map(|v| v.vehicle_type).unwrap_or_default())),
-                window,
-                cx,
-            ),
+            vehicle_type: type_select(v.map(|v| v.vehicle_type.key()), window, cx),
             plate: field("AA-123-BB", v.and_then(|v| v.plate_number.as_deref()), window, cx),
             make: field("Honda", v.map(|v| v.make.as_str()), window, cx),
             model: field("CBR 600", v.map(|v| v.model.as_str()), window, cx),
@@ -195,11 +194,7 @@ impl VehicleForm {
     }
 
     pub fn input(&self, cx: &App) -> VehicleInput {
-        let vehicle_type = match self.vehicle_type.value(cx).as_deref() {
-            Some("bicycle") => VehicleType::Bicycle,
-            Some("electric") => VehicleType::Electric,
-            _ => VehicleType::Moto,
-        };
+        let vehicle_type = self.vehicle_type.value(cx).map(VehicleType).unwrap_or_default();
         let unit = match self.unit.value(cx).as_deref() {
             Some("miles") => OdometerUnit::Miles,
             Some("hours") => OdometerUnit::Hours,

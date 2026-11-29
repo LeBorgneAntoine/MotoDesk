@@ -24,6 +24,7 @@ use crate::backend::ApiExt as _;
 use crate::format::{self, humanize_error};
 use crate::router::Router;
 use crate::pages::vehicle::{self, VehicleForm, VehicleFormHost, vehicle_icon, vehicle_meta};
+use crate::vehicle_categories::{self, VehicleCategories};
 use forms::ClientForm;
 
 const PAGE_SIZE: usize = 50;
@@ -105,6 +106,7 @@ fn counted(count: usize, one: &str, many: &str) -> String {
 
 impl ClientsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        vehicle_categories::refresh(cx);
         let search = TextModel::builder().placeholder("Rechercher un client…").build(window, cx);
         let panels = cx.new(PanelStack::new);
         let subscriptions = vec![
@@ -114,6 +116,7 @@ impl ClientsPage {
                 }
             }),
             cx.observe(&panels, |this, _, cx| this.panels_changed(cx)),
+            cx.observe(&VehicleCategories::global(cx), |_, _, cx| cx.notify()),
         ];
 
         let mut page = Self {
@@ -448,7 +451,7 @@ impl ClientsPage {
     fn open_vehicle(&mut self, vehicle: Vehicle, cx: &mut Context<Self>) {
         let owner = self.detail.as_ref().map(|d| format_client_name(d.client.first_name.as_deref(), &d.client.last_name));
         let mut layer = PanelLayer::new(VEHICLE, vehicle.id.clone(), format_vehicle_label(&vehicle.make, &vehicle.model, vehicle.year))
-            .icon(vehicle_icon(vehicle.vehicle_type));
+            .icon(vehicle_icon(&vehicle.vehicle_type, cx));
         if let Some(owner) = owner {
             layer = layer.subtitle(owner);
         }
@@ -471,7 +474,7 @@ impl ClientsPage {
         let form = VehicleForm::new(None, window, cx);
         form.focus(window, cx);
         self.vehicle_form = Some(form);
-        let layer = PanelLayer::new(VEHICLE, NEW, "Nouveau véhicule").icon(IconName::Wrench);
+        let layer = PanelLayer::new(VEHICLE, NEW, "Nouveau véhicule").icon(VEHICLE_ICON);
         self.update_panels(cx, |stack| {
             stack.open(layer);
         });
@@ -761,8 +764,8 @@ impl ClientsPage {
             vehicles.child(col().children(detail.vehicles.iter().map(|vehicle| {
                 let to_open = vehicle.clone();
                 ListRow::new(ElementId::Name(format!("vehicle-{}", vehicle.id).into()), format_vehicle_label(&vehicle.make, &vehicle.model, vehicle.year))
-                    .meta(vehicle_meta(vehicle))
-                    .icon(vehicle_icon(vehicle.vehicle_type))
+                    .meta(vehicle_meta(vehicle, cx))
+                    .icon(vehicle_icon(&vehicle.vehicle_type, cx))
                     .selected(open.as_deref() == Some(vehicle.id.as_str()))
                     .when(vehicle.is_stock, |row| row.trailing(Tag::new("Stock").status(Status::Accent)))
                     .trailing(Icon::new(IconName::ChevronRight).sm())
@@ -855,7 +858,7 @@ impl ClientsPage {
                 ),
             );
 
-        vehicle::sections(panel, vehicle)
+        vehicle::sections(panel, vehicle, cx)
             .footer(Button::new("vehicle-close").ghost().label("Fermer").on_click(move |_, window, cx| request_close(&stack, window, cx)))
             .footer(Button::new("vehicle-modify").primary().icon(IconName::Pencil).label("Modifier").on_click(
                 cx.listener(|this, _, window, cx| this.start_edit_vehicle(window, cx)),

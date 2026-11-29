@@ -145,7 +145,6 @@ pub fn one_of(field: &str, value: &Option<String>, allowed: &[&str]) -> LocalRes
 }
 
 pub const MAX_CENTS: i64 = 100_000_000_00; // 100 million euros
-pub const VEHICLE_TYPES: &[&str] = &["moto", "bicycle", "electric"];
 pub const ODOMETER_UNITS: &[&str] = &["km", "miles", "hours"];
 
 #[cfg(test)]
@@ -205,7 +204,7 @@ mod tests {
         assert_eq!(required("Nom", "  Martin ", 100).unwrap(), "Martin");
         assert!(required("Nom", "   ", 100).is_err());
         assert!(required("Nom", &"x".repeat(101), 100).is_err());
-        assert!(one_of("Type", &s("moto"), VEHICLE_TYPES).is_ok());
-        assert!(one_of("Type", &s("fusée"), VEHICLE_TYPES).is_err());
+        assert!(one_of("Unité", &s("km"), ODOMETER_UNITS).is_ok());
+        assert!(one_of("Unité", &s("lieues"), ODOMETER_UNITS).is_err());
     }
 }

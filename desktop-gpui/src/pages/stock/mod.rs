@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use motodesk_client::products::{
-    self, Category, ListQuery, Product, ProductListItem, is_low_stock, variant_root_name, vehicle_type_label,
+    self, Category, ListQuery, Product, ProductListItem, is_low_stock, variant_root_name,
 };
 use motodesk_client::stock::{self, MovementInput, MovementKind, StockMovement, Supplier, SupplierInput, movement_kind_label};
 use motodesk_client::{ApiError, settings};
@@ -19,6 +19,7 @@ use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
 use self::forms::{CategoryForm, ProductForm, VariantForm, price_cents, to_quantity};
+use crate::vehicle_categories;
 use crate::backend::ApiExt as _;
 use crate::format::{self, cents_to_text, humanize_error};
 use crate::router::Router;
@@ -1210,7 +1211,7 @@ impl StockPage {
                 format!("{} {}", format::integer(value), product.odometer_unit.as_deref().unwrap_or_default()).trim().to_string()
             });
             panel = panel.child(PanelSection::new("Attributs véhicule").icon(IconName::Bike).child(InfoList::new(vec![
-                InfoItem::new("Type", product.vehicle_type.as_deref().map(|kind| vehicle_type_label(kind).to_string())),
+                InfoItem::new("Type", product.vehicle_type.as_deref().map(|kind| vehicle_categories::label(kind, cx))),
                 InfoItem::new("Année", product.year.map(|year| year.to_string())),
                 InfoItem::new("Cylindrée", product.cylinder_capacity.filter(|cc| *cc != 0).map(|cc| format!("{cc} cm³"))),
                 InfoItem::new("Immatriculation", product.plate_number.clone()).mono(),

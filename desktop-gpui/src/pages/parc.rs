@@ -8,17 +8,19 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use motodesk_client::clients::{
-    self, ListQuery, Reprise, Vehicle, VehicleSellInput, VehicleType, format_client_name, format_vehicle_label,
-    vehicle_margin_cents,
+    self, ListQuery, Reprise, Vehicle, VehicleSellInput, format_client_name, format_vehicle_label, vehicle_margin_cents,
 };
+use motodesk_client::vehicle_categories::{self as categories_api, VehicleCategory};
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
+use crate::auth::AuthStore;
 use crate::backend::ApiExt as _;
 use crate::format::{self, euros_to_cents, humanize_error};
 use crate::pages::vehicle::{self, VehicleForm, VehicleFormHost};
 use crate::router::Router;
+use crate::vehicle_categories::{self, VehicleCategories};
 
 /// How long the list waits after the last keystroke before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -27,12 +29,25 @@ const BUYERS_SHOWN: u32 = 40;
 
 const VEHICLE: &str = "vehicle";
 const NEW: &str = "new";
+const CATEGORY: &str = "category";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     View,
     Create,
     Edit,
+}
+
+/// A category being added or changed.
+struct CategoryForm {
+    /// `None` for a new one.
+    editing: Option<VehicleCategory>,
+    name: TextModel,
+    icon: SharedString,
+    started_as: (String, SharedString),
+    saving: bool,
+    error: Option<SharedString>,
+    _typed: Subscription,
 }
 
 /// The sale being prepared in the "Vendre" dialog.
@@ -53,7 +68,9 @@ pub struct ParcPage {
     vehicles: Vec<Vehicle>,
     /// The vehicles of the chosen type: what the table shows.
     shown: Rc<Vec<Vehicle>>,
-    filter: Option<VehicleType>,
+    /// The key of the category shown alone, if one is.
+    filter: Option<String>,
+    category: Option<CategoryForm>,
     loading: bool,
     error: Option<SharedString>,
     search: TextModel,
@@ -83,7 +100,9 @@ impl ParcPage {
                 }
             }),
             cx.observe(&panels, |this, _, cx| this.panels_changed(cx)),
+            cx.observe(&VehicleCategories::global(cx), |this, _, cx| this.categories_changed(cx)),
         ];
+        vehicle_categories::refresh(cx);
         let remembered = Router::global(cx).read(cx).param("panel").map(PanelStack::parse).unwrap_or_default();
         let reopen = remembered.into_iter().find(|(kind, key)| kind == VEHICLE && key != NEW).map(|(_, key)| key);
 
@@ -91,6 +110,7 @@ impl ParcPage {
             vehicles: Vec::new(),
             shown: Rc::new(Vec::new()),
             filter: None,
+            category: None,
             loading: true,
             error: None,
             search,
@@ -141,19 +161,19 @@ impl ParcPage {
     }
 
     fn apply_filter(&mut self) {
-        let filter = self.filter;
+        let filter = self.filter.as_deref();
         self.shown =
-            Rc::new(self.vehicles.iter().filter(|v| filter.is_none_or(|kind| v.vehicle_type == kind)).cloned().collect());
+            Rc::new(self.vehicles.iter().filter(|v| filter.is_none_or(|key| v.vehicle_type.key() == key)).cloned().collect());
     }
 
-    fn set_filter(&mut self, filter: Option<VehicleType>, cx: &mut Context<Self>) {
+    fn set_filter(&mut self, filter: Option<String>, cx: &mut Context<Self>) {
         self.filter = filter;
         self.apply_filter();
         cx.notify();
     }
 
-    fn count(&self, kind: VehicleType) -> usize {
-        self.vehicles.iter().filter(|v| v.vehicle_type == kind).count()
+    fn count(&self, key: &str) -> usize {
+        self.vehicles.iter().filter(|v| v.vehicle_type.key() == key).count()
     }
 
     fn search_changed(&mut self, cx: &mut Context<Self>) {
@@ -170,6 +190,181 @@ impl ParcPage {
         .detach();
     }
 
+    // ---- the categories ---------------------------------------------------------------------
+
+    /// The list changed (here or from another PC): a filter on a category that is gone goes too.
+    fn categories_changed(&mut self, cx: &mut Context<Self>) {
+        let categories = vehicle_categories::all(cx);
+        if self.filter.as_ref().is_some_and(|key| !categories.iter().any(|category| &category.key == key)) {
+            self.filter = None;
+        }
+        self.apply_filter();
+        cx.notify();
+    }
+
+    /// `None` for a new category.
+    fn open_category(&mut self, category: Option<VehicleCategory>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = TextModel::builder()
+            .placeholder("ex. Scooter, Quad, Trottinette")
+            .value(category.as_ref().map(|category| category.label.clone()).unwrap_or_default())
+            .build(window, cx);
+        let typed = name.on_event(window, cx, |this, event, window, cx| match event {
+            TextEvent::Changed => this.category_changed(cx),
+            TextEvent::Submitted { .. } => this.save_category(window, cx),
+            _ => {}
+        });
+        name.focus(window, cx);
+        let layer = match &category {
+            Some(category) => PanelLayer::new(CATEGORY, category.key.clone(), category.label.clone())
+                .subtitle("Catégorie de véhicules"),
+            None => PanelLayer::new(CATEGORY, NEW, "Nouvelle catégorie"),
+        };
+        let icon: SharedString = match &category {
+            Some(category) => category.icon.clone().into(),
+            None => "motorbike".into(),
+        };
+        self.category = Some(CategoryForm {
+            started_as: (name.text(cx), icon.clone()),
+            editing: category,
+            name,
+            icon,
+            saving: false,
+            error: None,
+            _typed: typed,
+        });
+        self.update_panels(cx, |stack| {
+            stack.close_all();
+            stack.open(layer.icon(IconName::Tag).width(PanelWidth::Sm));
+        });
+    }
+
+    /// Something was typed or picked: the panel knows whether it holds unsaved work.
+    fn category_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.category.as_mut() else { return };
+        form.error = None;
+        let dirty = (form.name.text(cx), form.icon.clone()) != form.started_as;
+        if let Some(id) = self.layer(cx) {
+            self.update_panels(cx, |stack| stack.set_dirty(&id, dirty));
+        }
+        cx.notify();
+    }
+
+    fn save_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.category.as_mut() else { return };
+        if form.saving {
+            return;
+        }
+        let Some(label) = form.name.trimmed(cx) else {
+            form.error = Some("Donnez un nom à la catégorie.".into());
+            return cx.notify();
+        };
+        let (key, icon) = (form.editing.as_ref().map(|category| category.key.clone()), form.icon.to_string());
+        form.saving = true;
+        form.error = None;
+        cx.notify();
+        let creating = key.is_none();
+        cx.api_in(
+            window,
+            move |client| async move {
+                match key {
+                    Some(key) => categories_api::update(&client, &key, &label, &icon).await,
+                    None => categories_api::create(&client, &label, &icon).await,
+                }
+            },
+            move |this, result, window, cx| match result {
+                Ok(list) => {
+                    toast::success(if creating { "Catégorie créée." } else { "Catégorie enregistrée." }, window, cx);
+                    VehicleCategories::global(cx).update(cx, |categories, cx| categories.set(list, cx));
+                    this.update_panels(cx, |stack| stack.close_all());
+                    cx.notify();
+                }
+                Err(error) => {
+                    if let Some(form) = this.category.as_mut() {
+                        form.saving = false;
+                        form.error = Some(humanize_error(&error, "Impossible d'enregistrer la catégorie.").into());
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn ask_delete_category(&mut self, category: VehicleCategory, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity();
+        Confirm::new("Supprimer cette catégorie ?", format!("Supprimer « {} » ? Aucun véhicule n'y est classé.", category.label))
+            .confirm_label("Supprimer")
+            .danger()
+            .open(window, cx, move |window, cx| {
+                let key = category.key.clone();
+                page.update(cx, |_, cx| {
+                    cx.api_in(
+                        window,
+                        move |client| async move { categories_api::delete(&client, &key).await },
+                        |this, result, window, cx| match result {
+                            Ok(()) => {
+                                toast::success("Catégorie supprimée.", window, cx);
+                                vehicle_categories::refresh(cx);
+                                this.update_panels(cx, |stack| stack.close_all());
+                            }
+                            Err(error) => toast::error(humanize_error(&error, "Suppression impossible."), window, cx),
+                        },
+                    )
+                })
+            });
+    }
+
+    fn category_panel(&self, layer: &PanelLayer, cx: &mut Context<Self>) -> Panel {
+        let panel = Panel::new(&self.panels, layer.id.clone());
+        let Some(form) = self.category.as_ref() else { return panel };
+        let stack = self.panels.clone();
+        let m = cx.ui().m;
+        // One in use stays: the button is only offered for one that can go.
+        let panel = match form.editing.clone().filter(|category| category.used == 0) {
+            Some(category) => panel.action(
+                IconButton::new("parc-category-delete", IconName::Trash)
+                    .title("Supprimer la catégorie")
+                    .size(IconButtonSize::Md)
+                    .danger()
+                    .on_click(cx.listener(move |this, _, window, cx| this.ask_delete_category(category.clone(), window, cx))),
+            ),
+            None => panel,
+        };
+        let page = cx.entity();
+        let picker = IconPicker::new("parc-category-icons", vehicle_categories::icon_choices(), form.icon.clone(), move |icon, _, cx| {
+            let icon = icon.clone();
+            page.update(cx, |this, cx| {
+                if let Some(form) = this.category.as_mut() {
+                    form.icon = icon;
+                }
+                this.category_changed(cx);
+            });
+        });
+        panel
+            .child(
+                PanelSection::new("Catégorie").icon(IconName::Tag).child(
+                    col()
+                        .gap(m.space_4)
+                        .children(form.error.clone().map(|error| Alert::danger().child(error)))
+                        .child(FormField::new("Nom").required().child(Input::new(&form.name)))
+                        .child(FormField::new("Icône").child(picker)),
+                ),
+            )
+            .footer(
+                Button::new("parc-category-cancel")
+                    .ghost()
+                    .label("Annuler")
+                    .disabled(form.saving)
+                    .on_click(move |_, window, cx| request_close(&stack, window, cx)),
+            )
+            .footer(
+                Button::new("parc-category-save")
+                    .primary()
+                    .loading(form.saving)
+                    .label(if form.editing.is_some() { "Enregistrer" } else { "Créer" })
+                    .on_click(cx.listener(|this, _, window, cx| this.save_category(window, cx))),
+            )
+    }
+
     // ---- the panel --------------------------------------------------------------------------
 
     fn panels_changed(&mut self, cx: &mut Context<Self>) {
@@ -178,6 +373,7 @@ impl ParcPage {
             (stack.is_open(), stack.serialize())
         };
         if !open {
+            self.category = None;
             self.current = None;
             self.vehicle_form = None;
             self.save_error = None;
@@ -216,6 +412,7 @@ impl ParcPage {
         let layer =
             PanelLayer::new(VEHICLE, vehicle.id.clone(), format_vehicle_label(&vehicle.make, &vehicle.model, vehicle.year))
                 .icon(VEHICLE_ICON);
+        self.category = None;
         self.current = Some(vehicle);
         self.mode = Mode::View;
         self.vehicle_form = None;
@@ -481,36 +678,42 @@ impl ParcPage {
     // ---- drawing ----------------------------------------------------------------------------
 
     fn rail(&self, cx: &mut Context<Self>) -> FilterRail {
-        let choice = |id: &'static str, title: &'static str, icon: IconName, kind: Option<VehicleType>, count: usize| {
-            ListRow::new(id, title)
-                .icon(icon)
-                .count(count.to_string(), None)
-                .selected(self.filter == kind)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_filter(kind, cx)))
+        let admin = AuthStore::global(cx).read(cx).is_admin();
+        let all = ListRow::new("parc-all", "Tous")
+            .icon(VEHICLE_ICON)
+            .count(self.vehicles.len().to_string(), None)
+            .selected(self.filter.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.set_filter(None, cx)));
+        let rail = FilterRail::new("parc-rail", "Parc").child(all);
+        let rail = if admin {
+            rail.action(
+                IconButton::new("parc-category-new", IconName::Plus)
+                    .title("Nouvelle catégorie")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_category(None, window, cx))),
+            )
+        } else {
+            rail
         };
-        FilterRail::new("parc-rail", "Parc")
-            .child(choice("parc-all", "Tous", VEHICLE_ICON, None, self.vehicles.len()))
-            .child(choice(
-                "parc-moto",
-                VehicleType::Moto.label(),
-                IconName::Wrench,
-                Some(VehicleType::Moto),
-                self.count(VehicleType::Moto),
-            ))
-            .child(choice(
-                "parc-bicycle",
-                VehicleType::Bicycle.label(),
-                IconName::Bike,
-                Some(VehicleType::Bicycle),
-                self.count(VehicleType::Bicycle),
-            ))
-            .child(choice(
-                "parc-electric",
-                VehicleType::Electric.label(),
-                IconName::Zap,
-                Some(VehicleType::Electric),
-                self.count(VehicleType::Electric),
-            ))
+        rail.children(vehicle_categories::all(cx).into_iter().enumerate().map(|(index, category)| {
+            let (key, to_edit) = (category.key.clone(), category.clone());
+            let row = ListRow::new(("parc-category", index), category.label.clone())
+                .icon(vehicle_categories::drawn(&category.icon))
+                .count(self.count(&category.key).to_string(), None)
+                .selected(self.filter.as_deref() == Some(category.key.as_str()));
+            // The list is a shop-wide setting: an administrator's to change.
+            let row = if admin {
+                row.trailing(IconButton::new(("parc-category-edit", index), IconName::Pencil).title("Modifier la catégorie").on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        // The click is for the button, not for the row under it.
+                        cx.stop_propagation();
+                        this.open_category(Some(to_edit.clone()), window, cx)
+                    }),
+                ))
+            } else {
+                row
+            };
+            row.on_click(cx.listener(move |this, _, _, cx| this.set_filter(Some(key.clone()), cx)))
+        }))
     }
 
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -632,7 +835,7 @@ impl ParcPage {
             cx.listener(|this, _, window, cx| this.start_edit(window, cx)),
         );
 
-        vehicle::sections(panel, vehicle)
+        vehicle::sections(panel, vehicle, cx)
             .footer(Button::new("parc-close").ghost().label("Fermer").on_click(move |_, window, cx| request_close(&stack, window, cx)))
             .when(vehicle.is_stock, |panel| {
                 panel.footer(Button::new("parc-sell").primary().icon(IconName::ShoppingCart).label("Vendre").on_click(
@@ -669,7 +872,10 @@ impl Render for ParcPage {
         let c = cx.ui().colors;
         let shown = self.shown.len();
         let layers: Vec<PanelLayer> = self.panels.read(cx).layers().to_vec();
-        let panels: Vec<Panel> = layers.iter().map(|layer| self.panel(layer, cx)).collect();
+        let panels: Vec<Panel> = layers
+            .iter()
+            .map(|layer| if layer.kind.as_ref() == CATEGORY { self.category_panel(layer, cx) } else { self.panel(layer, cx) })
+            .collect();
 
         row()
             .relative()

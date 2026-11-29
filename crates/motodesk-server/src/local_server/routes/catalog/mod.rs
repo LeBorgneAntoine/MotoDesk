@@ -275,7 +275,7 @@ async fn categories_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn slugify(s: &str) -> String {
+pub(crate) fn slugify(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_dash = false;
     for ch in s.chars() {
@@ -751,7 +751,6 @@ fn check_product(b: &ProductInput) -> LocalResult<()> {
     v::non_negative("Kilométrage", b.odometer_value, 9_999_999)?;
     v::non_negative("Cylindrée", b.cylinder_capacity, 10_000)?;
     v::year(b.year, i64::from(Utc::now().year()))?;
-    v::one_of("Type de véhicule", &b.vehicle_type, v::VEHICLE_TYPES)?;
     v::one_of("Unité de kilométrage", &b.odometer_unit, v::ODOMETER_UNITS)?;
     v::vin(&b.vin_or_serial)?;
     v::plate(&b.plate_number)?;
@@ -763,6 +762,7 @@ async fn products_create(
     Json(body): Json<ProductInput>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
     check_product(&body)?;
+    crate::local_server::routes::vehicle_categories::check(&state.db, &body.vehicle_type).await?;
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
 
@@ -832,6 +832,7 @@ async fn products_update(
     Json(body): Json<ProductInput>,
 ) -> LocalResult<Json<Value>> {
     check_product(&body)?;
+    crate::local_server::routes::vehicle_categories::check(&state.db, &body.vehicle_type).await?;
     let existing = find_product(&state.db, &id.to_string()).await?;
     let now = Utc::now().to_rfc3339();
 
