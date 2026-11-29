@@ -131,16 +131,16 @@ async fn templates_get(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<Json<Value>> {
-    let row = find_template(&state, &id.to_string()).await?;
+    let row = find_template(&state.db, &id.to_string()).await?;
     Ok(Json(template_to_json(&row)))
 }
 
-async fn find_template(state: &SharedState, id: &str) -> LocalResult<TemplateRow> {
+async fn find_template<'e>(db: impl sqlx::SqliteExecutor<'e>, id: &str) -> LocalResult<TemplateRow> {
     let sql =
         format!("SELECT {TEMPLATE_COLS} FROM doc_templates WHERE id = $1 AND deleted_at IS NULL");
     let row: TemplateRow = sqlx::query_as(&sql)
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await?
         .ok_or(LocalError::NotFound)?;
     Ok(row)
@@ -154,6 +154,8 @@ async fn templates_create(
     let now = Utc::now().to_rfc3339();
     let schema_str = body.schema.to_string();
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO doc_templates (
             id, name, kind, page_size, orientation, schema, thumbnail_data_url,
@@ -171,14 +173,13 @@ async fn templates_create(
     .bind(bool_to_int(body.is_archived, false))
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_template(&state, &id.to_string()).await?;
+    let row = find_template(&mut *tx, &id.to_string()).await?;
     let payload = template_to_json(&row);
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::DocTemplate,
         id,
@@ -187,6 +188,7 @@ async fn templates_create(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
 }
@@ -196,10 +198,12 @@ async fn templates_patch(
     Path(id): Path<Uuid>,
     Json(body): Json<TemplateInput>,
 ) -> LocalResult<Json<Value>> {
-    let existing = find_template(&state, &id.to_string()).await?;
+    let existing = find_template(&state.db, &id.to_string()).await?;
     let now = Utc::now().to_rfc3339();
     let schema_str = body.schema.to_string();
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"UPDATE doc_templates SET
             name               = $2,
@@ -228,14 +232,13 @@ async fn templates_patch(
     .bind(bool_to_int(body.is_default, existing.is_default != 0))
     .bind(bool_to_int(body.is_archived, existing.is_archived != 0))
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_template(&state, &id.to_string()).await?;
+    let row = find_template(&mut *tx, &id.to_string()).await?;
     let payload = template_to_json(&row);
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::DocTemplate,
         id,
@@ -244,6 +247,7 @@ async fn templates_patch(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }
@@ -253,19 +257,20 @@ async fn templates_delete(
     Path(id): Path<Uuid>,
 ) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let r = sqlx::query(
         "UPDATE doc_templates SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::DocTemplate,
         id,
@@ -274,6 +279,7 @@ async fn templates_delete(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -282,11 +288,13 @@ async fn templates_duplicate(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
-    let src = find_template(&state, &id.to_string()).await?;
+    let src = find_template(&state.db, &id.to_string()).await?;
     let new_id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let new_name = format!("{} (copie)", src.name);
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO doc_templates (
             id, name, kind, page_size, orientation, schema, thumbnail_data_url,
@@ -302,14 +310,13 @@ async fn templates_duplicate(
     .bind(src.thumbnail_data_url.as_deref())
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_template(&state, &new_id.to_string()).await?;
+    let row = find_template(&mut *tx, &new_id.to_string()).await?;
     let payload = template_to_json(&row);
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::DocTemplate,
         new_id,
@@ -318,6 +325,7 @@ async fn templates_duplicate(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
 }
@@ -326,8 +334,9 @@ async fn templates_set_default(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<Json<Value>> {
-    let target = find_template(&state, &id.to_string()).await?;
+    let target = find_template(&state.db, &id.to_string()).await?;
 
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "UPDATE doc_templates SET is_default = 0 WHERE kind = $1 AND is_default = 1 AND deleted_at IS NULL",
@@ -343,13 +352,11 @@ async fn templates_set_default(
     .bind(Utc::now().to_rfc3339())
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
-    let row = find_template(&state, &id.to_string()).await?;
+    let row = find_template(&mut *tx, &id.to_string()).await?;
     let payload = template_to_json(&row);
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::DocTemplate,
         id,
@@ -358,6 +365,7 @@ async fn templates_set_default(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }

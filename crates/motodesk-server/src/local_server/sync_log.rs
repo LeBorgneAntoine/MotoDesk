@@ -10,10 +10,31 @@ use uuid::Uuid;
 use crate::local_server::db;
 use crate::local_server::error::LocalResult;
 
-/// Append a change-log entry inside a transaction so the per-device `seq` is
-/// monotonic even under concurrent writes.
+/// Announce a change that stands on its own. A record that is being written is announced with
+/// [`append_in_tx`], in the transaction that writes it.
 pub async fn append(
     pool: &SqlitePool,
+    device_id: Uuid,
+    entity_type: EntityType,
+    entity_id: Uuid,
+    op: OpKind,
+    payload: Value,
+    field_meta: Option<FieldMetaMap>,
+) -> LocalResult<ChangeLogEntry> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let entry = append_in_tx(&mut tx, device_id, entity_type, entity_id, op, payload, field_meta).await?;
+    tx.commit().await?;
+    Ok(entry)
+}
+
+/// Announce a change in the transaction that makes it: either both are kept or neither.
+/// Announcing afterwards could fail with the record saved, which was then answered as failed,
+/// saved again by whoever believed it, and never sent to the other PCs.
+///
+/// The transaction is also what keeps the per-device `seq` monotonic under concurrent writes.
+/// `device_id` is to be read before the transaction opens: finding it may itself write.
+pub async fn append_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     device_id: Uuid,
     entity_type: EntityType,
     entity_id: Uuid,
@@ -28,7 +49,7 @@ pub async fn append(
     let meta = match field_meta {
         Some(meta) => meta,
         None if op == OpKind::Update => {
-            let before = announced_state(pool, entity_type, entity_id).await?;
+            let before = announced_state(tx, entity_type, entity_id).await?;
             changed_stamps(before.as_ref(), &payload, device_id, Utc::now())
         }
         None => stamps_for_payload(&payload, device_id, Utc::now()),
@@ -36,8 +57,7 @@ pub async fn append(
     let id = Uuid::new_v4();
     let created_at = Utc::now();
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let seq = db::next_seq(&mut tx, device_id).await?;
+    let seq = db::next_seq(tx, device_id).await?;
     sqlx::query(
         r#"
         INSERT INTO change_log (id, device_id, seq, entity_type, entity_id, op, payload, field_meta, created_at, synced_to_cloud, relayed)
@@ -53,14 +73,13 @@ pub async fn append(
     .bind(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
     .bind(created_at.to_rfc3339())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
 
     // The row has to know it was just edited too, or a change from elsewhere that is
     // older than this edit would be applied over it.
     if own_stamps {
-        remember_stamps(pool, entity_type, entity_id, &meta).await?;
+        remember_stamps(tx, entity_type, entity_id, &meta).await?;
     }
 
     Ok(ChangeLogEntry {
@@ -112,7 +131,7 @@ pub async fn append_delete(
 /// What this device last knew of a row, rebuilt from the changes it holds for it: the
 /// payloads of the latest few, oldest first, laid over one another.
 async fn announced_state(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     entity_type: EntityType,
     entity_id: Uuid,
 ) -> LocalResult<Option<serde_json::Map<String, Value>>> {
@@ -123,7 +142,7 @@ async fn announced_state(
     )
     .bind(entity_type.as_str())
     .bind(entity_id.to_string())
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     if rows.is_empty() {
         return Ok(None);
@@ -180,7 +199,7 @@ fn table_of(entity_type: EntityType) -> Option<&'static str> {
 
 /// Record on the row itself which fields this device just wrote, and when.
 async fn remember_stamps(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     entity_type: EntityType,
     entity_id: Uuid,
     stamps: &FieldMetaMap,
@@ -191,7 +210,7 @@ async fn remember_stamps(
     let held: Option<(String,)> =
         sqlx::query_as(&format!("SELECT field_meta FROM {table} WHERE id = $1"))
             .bind(entity_id.to_string())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
     let Some((held,)) = held else {
         return Ok(());
@@ -201,7 +220,7 @@ async fn remember_stamps(
     sqlx::query(&format!("UPDATE {table} SET field_meta = $2 WHERE id = $1"))
         .bind(entity_id.to_string())
         .bind(serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into()))
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }

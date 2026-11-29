@@ -204,6 +204,23 @@ pub(crate) async fn create(
     State(state): State<SharedState>,
     Json(body): Json<SaleInput>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (_, sale) = create_in_tx(&state, &mut tx, device_id, &body, None).await?;
+    tx.commit().await?;
+    state.notify_sync();
+    Ok((StatusCode::CREATED, Json(sale)))
+}
+
+/// Write a new draft or quote and announce it, in `tx`: for whoever writes something else that
+/// must be saved with it, or not at all. `source_quote` is the quote an invoice is made from.
+pub(crate) async fn create_in_tx(
+    state: &SharedState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: Uuid,
+    body: &SaleInput,
+    source_quote: Option<Uuid>,
+) -> LocalResult<(Uuid, Value)> {
     let status = match body.status.as_deref() {
         None | Some("draft") => "draft",
         Some("quote") => "quote",
@@ -216,10 +233,9 @@ pub(crate) async fn create(
 
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
-    let device_id = state.device_id().await?;
     let totals = compute(&body.lines)?;
+    let company_id = state.company_id.read().await.map(|c| c.to_string());
 
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
         INSERT INTO sales (
@@ -249,27 +265,21 @@ pub(crate) async fn create(
     .bind(totals.total_ttc_cents)
     .bind(&body.notes)
     .bind(&now)
-    .bind(state.company_id.read().await.map(|c| c.to_string()))
-    .execute(&mut *tx)
+    .bind(company_id)
+    .execute(&mut **tx)
     .await?;
 
-    write_lines(&mut tx, id, &body.lines, &totals, &now).await?;
-    tx.commit().await?;
-
-    let sale = load_sale(&state, id).await?;
-    let _ = sync_log::append(
-        &state.db,
-        device_id,
-        EntityType::Sale,
-        id,
-        OpKind::Insert,
-        sale.clone(),
-        None,
-    )
-    .await?;
-    state.notify_sync();
-
-    Ok((StatusCode::CREATED, Json(sale)))
+    write_lines(tx, id, &body.lines, &totals, &now).await?;
+    if let Some(quote_id) = source_quote {
+        sqlx::query("UPDATE sales SET source_quote_id = $2 WHERE id = $1")
+            .bind(id.to_string())
+            .bind(quote_id.to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
+    let sale = load_sale_on(tx, id).await?;
+    sync_log::append_in_tx(tx, device_id, EntityType::Sale, id, OpKind::Insert, sale.clone(), None).await?;
+    Ok((id, sale))
 }
 
 async fn update(
@@ -316,11 +326,10 @@ async fn update(
         .execute(&mut *tx)
         .await?;
     write_lines(&mut tx, id, &body.lines, &totals, &now).await?;
-    tx.commit().await?;
 
-    let sale = load_sale(&state, id).await?;
-    let _ = sync_log::append(
-        &state.db,
+    let sale = load_sale_on(&mut tx, id).await?;
+    sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Sale,
         id,
@@ -329,6 +338,7 @@ async fn update(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(sale))
 }
@@ -376,11 +386,10 @@ async fn replace_lines(
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
-    let sale = load_sale(&state, id).await?;
-    let _ = sync_log::append(
-        &state.db,
+    let sale = load_sale_on(&mut tx, id).await?;
+    sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Sale,
         id,
@@ -389,6 +398,7 @@ async fn replace_lines(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(sale))
 }
@@ -397,15 +407,16 @@ async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> Local
     ensure_editable(&state, id).await?;
 
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("UPDATE sales SET deleted_at = $2 WHERE id = $1 AND locked_at IS NULL")
         .bind(id.to_string())
         .bind(&now)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Sale,
         id,
@@ -414,6 +425,7 @@ async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> Local
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -504,6 +516,7 @@ pub(crate) async fn issue_quote(
     }
     let register = fiscal::current(&state).await?;
     let now = Utc::now();
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let (_, reference) = fiscal::next_number(&mut tx, &register, DocumentKind::Quote, now.year()).await?;
     let updated = sqlx::query(
@@ -519,11 +532,10 @@ pub(crate) async fn issue_quote(
         // Someone issued it between the check and here: roll the number back too.
         return Err(LocalError::BadRequest("ce devis vient d'être émis par une autre opération".into()));
     }
-    tx.commit().await?;
 
-    let sale = load_sale(&state, id).await?;
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(&state.db, device_id, EntityType::Sale, id, OpKind::Update, sale.clone(), None).await?;
+    let sale = load_sale_on(&mut tx, id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Sale, id, OpKind::Update, sale.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(sale))
 }
@@ -562,33 +574,22 @@ pub(crate) async fn convert_quote(
         None => format!("Suite au devis {quote_ref}."),
     };
 
-    let (status, Json(draft)) = create(
-        State(state.clone()),
-        Json(SaleInput {
-            client_id: quote.get("client_id").and_then(|v| v.as_str()).map(String::from),
-            vehicle_id: quote.get("vehicle_id").and_then(|v| v.as_str()).map(String::from),
-            status: Some("draft".into()),
-            document_kind: Some("invoice".into()),
-            notes: Some(notes),
-            lines,
-            ..Default::default()
-        }),
-    )
-    .await?;
-    let draft_id = draft.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    sqlx::query("UPDATE sales SET source_quote_id = $2 WHERE id = $1")
-        .bind(&draft_id)
-        .bind(id.to_string())
-        .execute(&state.db)
-        .await?;
-    let draft_uuid = Uuid::parse_str(&draft_id).map_err(|e| LocalError::Internal(e.into()))?;
-    let draft = load_sale(&state, draft_uuid).await?;
-    // The link to the quote was written after the draft was announced to the other
-    // devices; announce it again so they know where this invoice comes from.
+    // The draft, its link to the quote and their announcement are one.
+    let input = SaleInput {
+        client_id: quote.get("client_id").and_then(|v| v.as_str()).map(String::from),
+        vehicle_id: quote.get("vehicle_id").and_then(|v| v.as_str()).map(String::from),
+        status: Some("draft".into()),
+        document_kind: Some("invoice".into()),
+        notes: Some(notes),
+        lines,
+        ..Default::default()
+    };
     let device_id = state.device_id().await?;
-    let _ = sync_log::append(&state.db, device_id, EntityType::Sale, draft_uuid, OpKind::Update, draft.clone(), None).await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (_, draft) = create_in_tx(&state, &mut tx, device_id, &input, Some(id)).await?;
+    tx.commit().await?;
     state.notify_sync();
-    Ok((status, Json(draft)))
+    Ok((StatusCode::CREATED, Json(draft)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1862,6 +1863,11 @@ async fn paid_total(state: &SharedState, sale_id: Uuid) -> LocalResult<i64> {
 }
 
 pub(crate) async fn load_sale(state: &SharedState, id: Uuid) -> LocalResult<Value> {
+    load_sale_on(&mut *state.db.acquire().await?, id).await
+}
+
+/// The same, as a transaction sees it: what it has written and not yet committed.
+pub(crate) async fn load_sale_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: Option<SaleRow> = sqlx::query_as(
         r#"
         SELECT id, client_id, vehicle_id, reference, status,
@@ -1876,7 +1882,7 @@ pub(crate) async fn load_sale(state: &SharedState, id: Uuid) -> LocalResult<Valu
         "#,
     )
     .bind(id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *conn)
     .await?;
     let row = row.ok_or(LocalError::NotFound)?;
 
@@ -1889,7 +1895,7 @@ pub(crate) async fn load_sale(state: &SharedState, id: Uuid) -> LocalResult<Valu
         "#,
     )
     .bind(id.to_string())
-    .fetch_all(&state.db)
+    .fetch_all(&mut *conn)
     .await?;
 
     let payments: Vec<PaymentRow> = sqlx::query_as(
@@ -1902,7 +1908,7 @@ pub(crate) async fn load_sale(state: &SharedState, id: Uuid) -> LocalResult<Valu
         "#,
     )
     .bind(id.to_string())
-    .fetch_all(&state.db)
+    .fetch_all(&mut *conn)
     .await?;
 
     let paid: i64 = payments.iter().map(|p| p.amount_cents).sum();

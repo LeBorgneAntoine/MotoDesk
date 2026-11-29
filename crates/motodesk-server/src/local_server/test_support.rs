@@ -141,6 +141,50 @@ pub async fn shop_with_openrouter(openrouter: &str) -> SharedState {
     Arc::new(state)
 }
 
+/// Make announcing a change to the other PCs fail, as a full disk or a database held by an
+/// exchange would. What writes a record and announces it must then do neither.
+pub async fn break_announcements(state: &SharedState) {
+    sqlx::query(
+        "CREATE TRIGGER test_no_announcement BEFORE INSERT ON change_log
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+pub async fn mend_announcements(state: &SharedState) {
+    sqlx::query("DROP TRIGGER test_no_announcement").execute(&state.db).await.unwrap();
+}
+
+/// How many changes have been announced.
+pub async fn announcements(state: &SharedState) -> i64 {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM change_log").fetch_one(&state.db).await.unwrap();
+    count
+}
+
+/// Every record a person writes, as text: what a refused write must leave as it was.
+pub async fn records(state: &SharedState) -> String {
+    let mut all = String::new();
+    for table in [
+        "app_settings", "categories", "clients", "doc_templates", "payments", "products", "sale_lines", "sales",
+        "stock_movements", "suppliers", "vehicles", "workshop_order_lines", "workshop_orders",
+    ] {
+        let columns: Vec<(String,)> = sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        assert!(!columns.is_empty(), "no table {table}");
+        let row = columns.iter().map(|(name,)| format!("quote(\"{name}\")")).collect::<Vec<_>>().join("||'|'||");
+        let rows: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT {row} FROM {table} ORDER BY 1")).fetch_all(&state.db).await.unwrap();
+        for (line,) in rows {
+            all.push_str(&format!("{table}: {line}\n"));
+        }
+    }
+    all
+}
+
 async fn shop_state() -> LocalState {
     // Tests would otherwise leave one key per throwaway register behind in the
     // developer's real credential store.

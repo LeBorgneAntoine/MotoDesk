@@ -15,7 +15,7 @@ use crate::local_server::credit;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::routes::sales::{self, LineInputBody, SaleInput};
 use crate::local_server::state::SharedState;
-use crate::local_server::sync_log::{self, append, field_meta_for_patch};
+use crate::local_server::sync_log::{self, field_meta_for_patch};
 use crate::local_server::validate;
 
 pub fn router() -> Router<SharedState> {
@@ -142,6 +142,22 @@ async fn insert_vehicle(
     body: &VehicleBody,
     force_stock: bool,
 ) -> LocalResult<Value> {
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let payload = insert_vehicle_in(&mut tx, device_id, client_id, body, force_stock).await?;
+    tx.commit().await?;
+    state.notify_sync();
+    Ok(payload)
+}
+
+/// Write a new vehicle and announce it, in `tx`.
+async fn insert_vehicle_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: Uuid,
+    client_id: Option<&str>,
+    body: &VehicleBody,
+    force_stock: bool,
+) -> LocalResult<Value> {
     let body = &validated_vehicle(body, true)?;
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
@@ -176,22 +192,11 @@ async fn insert_vehicle(
     .bind(body.selling_price_ttc_cents)
     .bind(&body.notes)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut **tx)
     .await?;
 
-    let device_id = state.device_id().await?;
-    let payload = load_vehicle(state, id).await?;
-    let _ = append(
-        &state.db,
-        device_id,
-        EntityType::Vehicle,
-        id,
-        OpKind::Insert,
-        payload.clone(),
-        None,
-    )
-    .await?;
-    state.notify_sync();
+    let payload = load_vehicle_on(tx, id).await?;
+    sync_log::append_in_tx(tx, device_id, EntityType::Vehicle, id, OpKind::Insert, payload.clone(), None).await?;
     Ok(payload)
 }
 
@@ -250,6 +255,7 @@ async fn sell_stock_vehicle(
         discount_bp: 0,
     }];
 
+    let mut trade_in = None;
     if let Some(reprise) = &body.reprise {
         let rvat = reprise.vat_rate_bp.unwrap_or(vat);
         if reprise.purchase_price_ht_cents != 0 {
@@ -264,43 +270,44 @@ async fn sell_stock_vehicle(
                 unit_price_ttc_cents: None,
             });
         }
-        insert_vehicle(
-            &state,
-            None,
-            &VehicleBody {
-                client_id: None,
-                vehicle_type: reprise.vehicle_type.clone(),
-                make: Some(reprise.make.clone()),
-                model: Some(reprise.model.clone()),
-                year: reprise.year,
-                cylinder_capacity: None,
-                vin_or_serial: reprise.vin_or_serial.clone(),
-                plate_number: reprise.plate_number.clone(),
-                odometer_value: None,
-                odometer_unit: None,
-                is_stock: Some(true),
-                purchase_price_ht_cents: Some(reprise.purchase_price_ht_cents.abs() as i32),
-                selling_price_ttc_cents: reprise.selling_price_ttc_cents,
-                notes: Some("Reprise VN/VO".into()),
-            },
-            true,
-        )
-        .await?;
+        trade_in = Some(VehicleBody {
+            client_id: None,
+            vehicle_type: reprise.vehicle_type.clone(),
+            make: Some(reprise.make.clone()),
+            model: Some(reprise.model.clone()),
+            year: reprise.year,
+            cylinder_capacity: None,
+            vin_or_serial: reprise.vin_or_serial.clone(),
+            plate_number: reprise.plate_number.clone(),
+            odometer_value: None,
+            odometer_unit: None,
+            is_stock: Some(true),
+            purchase_price_ht_cents: Some(reprise.purchase_price_ht_cents.abs() as i32),
+            selling_price_ttc_cents: reprise.selling_price_ttc_cents,
+            notes: Some("Reprise VN/VO".into()),
+        });
     }
 
-    sales::create(
-        State(state.clone()),
-        Json(SaleInput {
-            client_id: Some(body.client_id),
-            vehicle_id: Some(id.to_string()),
-            sale_date: None,
-            notes: None,
-            status: Some("draft".into()),
-            document_kind: Some("invoice".into()),
-            lines,
-        }),
-    )
-    .await
+    let input = SaleInput {
+        client_id: Some(body.client_id),
+        vehicle_id: Some(id.to_string()),
+        sale_date: None,
+        notes: None,
+        status: Some("draft".into()),
+        document_kind: Some("invoice".into()),
+        lines,
+    };
+    // The invoice and the bike taken in exchange are one: saved alone, a trade-in was entered
+    // again by whoever redid a sale that had failed.
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(vehicle) = &trade_in {
+        insert_vehicle_in(&mut tx, device_id, None, vehicle, true).await?;
+    }
+    let (_, sale) = sales::create_in_tx(&state, &mut tx, device_id, &input, None).await?;
+    tx.commit().await?;
+    state.notify_sync();
+    Ok((StatusCode::CREATED, Json(sale)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -520,11 +527,15 @@ async fn show(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalRe
 }
 
 async fn find_client(state: &SharedState, id: Uuid) -> LocalResult<Value> {
+    find_client_on(&mut *state.db.acquire().await?, id).await
+}
+
+async fn find_client_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: ClientRow = sqlx::query_as(
         "SELECT id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta FROM clients WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or(LocalError::NotFound)?;
     Ok(row_to_client(row))
@@ -544,6 +555,7 @@ async fn create(
         device_id,
     );
 
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
         INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta)
@@ -562,12 +574,12 @@ async fn create(
     .bind(&now)
     .bind(&now)
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let client = find_client(&state, id).await?;
-    let _ = append(
-        &state.db,
+    let client = find_client_on(&mut tx, id).await?;
+    sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Client,
         id,
@@ -576,6 +588,7 @@ async fn create(
         Some(meta),
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
 
     Ok((StatusCode::CREATED, Json(client)))
@@ -602,6 +615,7 @@ async fn update(
     let meta = field_meta_for_patch(&old_meta, &patch, device_id);
     let now = Utc::now().to_rfc3339();
 
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
         UPDATE clients SET first_name = $2, last_name = $3, phone = $4, email = $5,
@@ -623,12 +637,12 @@ async fn update(
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
     .bind(body.credit_limit_cents)
     .bind(body.credit_blocked.map(|b| if b { 1i64 } else { 0 }))
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let client = find_client(&state, id).await?;
-    let _ = append(
-        &state.db,
+    let client = find_client_on(&mut tx, id).await?;
+    sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Client,
         id,
@@ -637,12 +651,14 @@ async fn update(
         Some(meta),
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(client))
 }
 
 async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let r = sqlx::query("UPDATE clients SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL")
         .bind(id.to_string())
@@ -669,26 +685,14 @@ async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> Local
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     for (vehicle_id,) in detached {
         if let Ok(vid) = Uuid::parse_str(&vehicle_id) {
-            if let Ok(v) = load_vehicle(&state, vid).await {
-                let device_id = state.device_id().await?;
-                let _ = append(&state.db, device_id, EntityType::Vehicle, vid, OpKind::Update, v, None).await?;
-            }
+            let vehicle = load_vehicle_on(&mut tx, vid).await?;
+            sync_log::append_in_tx(&mut tx, device_id, EntityType::Vehicle, vid, OpKind::Update, vehicle, None).await?;
         }
     }
-    let device_id = state.device_id().await?;
-    let _ = append(
-        &state.db,
-        device_id,
-        EntityType::Client,
-        id,
-        OpKind::Delete,
-        json!({ "id": id }),
-        None,
-    )
-    .await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Client, id, OpKind::Delete, json!({ "id": id }), None).await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -749,6 +753,10 @@ async fn create_vehicle(
 }
 
 pub(crate) async fn load_vehicle(state: &SharedState, id: Uuid) -> LocalResult<Value> {
+    load_vehicle_on(&mut *state.db.acquire().await?, id).await
+}
+
+async fn load_vehicle_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: VehicleRow = sqlx::query_as(
         r#"
         SELECT id, client_id, vehicle_type, make, model, year, cylinder_capacity,
@@ -759,7 +767,7 @@ pub(crate) async fn load_vehicle(state: &SharedState, id: Uuid) -> LocalResult<V
         "#,
     )
     .bind(id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or(LocalError::NotFound)?;
     Ok(vehicle_json(row))
@@ -798,6 +806,8 @@ async fn update_vehicle(
         find_client(&state, owner).await?;
     }
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // The form always sends the whole record, so the optional fields are replaced
     // (an emptied plate really empties it). The mandatory ones keep their value
     // when absent. `COALESCE` on every column made it impossible to clear a field
@@ -840,12 +850,11 @@ async fn update_vehicle(
     .bind(&body.notes)
     .bind(&now)
     .bind(&body.client_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
-    let device_id = state.device_id().await?;
-    let payload = load_vehicle(&state, id).await?;
-    let _ = append(
-        &state.db,
+    let payload = load_vehicle_on(&mut tx, id).await?;
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Vehicle,
         id,
@@ -854,6 +863,7 @@ async fn update_vehicle(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }
@@ -863,6 +873,8 @@ async fn delete_vehicle(
     Path(id): Path<Uuid>,
 ) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // The VIN is UNIQUE across deleted rows too: free it so the vehicle can be
     // entered again.
     let r = sqlx::query(
@@ -872,14 +884,13 @@ async fn delete_vehicle(
     )
     .bind(id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Vehicle,
         id,
@@ -888,6 +899,7 @@ async fn delete_vehicle(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
