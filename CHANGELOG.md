@@ -32,6 +32,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Ouverture : quand le cloud est injoignable, ou sur un atelier en comptes locaux, le fichier de session de ce poste (`auth.store.json`) ne suffit plus à ouvrir l’application. Écrit à la main, il la faisait s’ouvrir sans mot de passe ; le service doit désormais détenir lui-même la même session.
 - Caisse : le mode « Simulateur (tests) » du terminal de paiement, réglé par défaut, est retiré. Il inscrivait avec chaque paiement par carte une référence d'autorisation inventée (« SIM-… »). La carte se valide comme avant, quand le terminal l'a acceptée.
 - Enregistrer ne peut plus « échouer » alors que c’est enregistré : une réception de stock, une fiche client, un produit, un devis, un ordre de réparation ou un réglage est écrit avec son annonce aux autres postes, ou pas du tout. Auparavant, un disque plein ou une base occupée donnait une erreur pour une saisie pourtant gardée (ressaisie en double) et jamais envoyée aux autres postes. La reprise d’un véhicule est enregistrée avec sa facture, et la modification d’un fournisseur est de nouveau transmise.
 - Une base dont certaines mises à jour avaient été enregistrées avec d'autres fins de ligne (versions de développement) s'ouvre de nouveau, au lieu de « migration 16 was previously applied but has been modified ».

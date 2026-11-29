@@ -81,3 +81,66 @@ pub async fn logout(client: &Client) {
 pub async fn local_me(client: &Client) -> ApiResult<PublicUser> {
     client.call(Method::GET, "/api/auth/me").public().send().await
 }
+
+// ---- the session of the previous run ---------------------------------------------------------
+
+/// Find the session of the previous run, if it still stands.
+///
+/// What is kept between two runs is a plain file anyone at this PC can write, so it is never
+/// taken at its word: the cloud confirms it, or the service holds the same session itself.
+pub async fn restore(client: &Client) -> Option<PublicUser> {
+    let cached = client.hydrate()?;
+    if cached.user.is_local() {
+        // A local session is the service's own record: there is no cloud to ask.
+        return match local_me(client).await {
+            Ok(me) if me.is_local() => Some(me),
+            _ => {
+                client.set_tokens(None);
+                None
+            }
+        };
+    }
+    if cached.access_token.is_empty() {
+        return None;
+    }
+    match client.cloud().me(&cached.access_token).await {
+        Ok(fresh) => {
+            let promoted = cached.user.role != fresh.role && fresh.role == "admin";
+            let mut bundle = TokenBundle { user: fresh, ..cached.clone() };
+            // Promoted to admin since the token was issued: a new token carries the role.
+            if promoted && !cached.refresh_token.is_empty() {
+                if let Ok(renewed) = client.cloud().refresh(&cached.refresh_token).await {
+                    bundle = renewed;
+                }
+            }
+            client.set_tokens(Some(bundle.clone()));
+            sync_session_to_local(client, &bundle).await;
+            Some(bundle.user)
+        }
+        // An expired access token is renewed, not signed out.
+        Err(e) if e.is_unauthorized() => match client.refresh_session().await {
+            Some(bundle) => {
+                sync_session_to_local(client, &bundle).await;
+                Some(bundle.user)
+            }
+            None if client.tokens().is_none() => None,
+            // The cloud could not be reached to renew.
+            None => held_by_service(client, &cached.user).await,
+        },
+        // Offline.
+        Err(_) => held_by_service(client, &cached.user).await,
+    }
+}
+
+/// The session when the cloud cannot be asked: the one the service holds for the same account,
+/// with the name and the role the service has for it.
+async fn held_by_service(client: &Client, claimed: &PublicUser) -> Option<PublicUser> {
+    match local_me(client).await {
+        // A local network's session is never reached through a file that says it is online.
+        Ok(held) if held.id == claimed.id && !held.is_local() => Some(held),
+        _ => {
+            client.set_tokens(None);
+            None
+        }
+    }
+}
