@@ -42,6 +42,8 @@ pub fn vehicles_router() -> Router<SharedState> {
 struct VehicleListQuery {
     is_stock: Option<String>,
     q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,11 +129,13 @@ async fn list_stock_vehicles(
           AND ($1 IS NULL
                OR vin_or_serial LIKE $1 OR plate_number LIKE $1
                OR make LIKE $1 OR model LIKE $1)
-        ORDER BY updated_at DESC
-        LIMIT 500
+        ORDER BY updated_at DESC, id
+        LIMIT $2 OFFSET $3
         "#,
     )
     .bind(needle)
+    .bind(q.limit.unwrap_or(500).clamp(1, 2_000))
+    .bind(q.offset.unwrap_or(0).max(0))
     .fetch_all(&state.db)
     .await?;
     Ok(Json(rows.into_iter().map(vehicle_json).collect()))
@@ -1131,6 +1135,7 @@ mod tests {
             Query(VehicleListQuery {
                 is_stock: Some("true".into()),
                 q: Some("VINREPRISE".into()),
+                ..Default::default()
             }),
         )
         .await

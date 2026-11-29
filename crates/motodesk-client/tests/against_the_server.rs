@@ -1400,3 +1400,35 @@ async fn a_file_claiming_an_online_account_does_not_open_a_local_network() {
         assert_eq!(auth::restore(&api).await, None, "{id}");
     }
 }
+
+/// The vehicles for sale and the workshop board used to stop at 500, without saying so: the
+/// rest could not be found, and the counts by category were wrong.
+#[tokio::test]
+async fn the_vehicles_for_sale_and_the_board_do_not_stop_at_a_first_page() {
+    // More than the service gives in one answer.
+    const MANY: usize = 2_003;
+    let state = test_support::shop().await;
+    let token = state.local_token.clone();
+    let store = TokenStore::in_dir(&state.data_dir);
+    let api = Client::new(Local::new(loopback_api(state.clone()), &token), Cloud::new("http://127.0.0.1:9"), store);
+
+    // All changed at the same instant, so that only a settled order tells the pages apart.
+    for (table, columns, values) in [
+        ("vehicles", "make, model, is_stock", "'Honda', 'CB', 1"),
+        ("workshop_orders", "label, status", "'Vidange', 'pending'"),
+    ] {
+        test_support::execute(&state, &format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {MANY})
+             INSERT INTO {table} (id, {columns}, created_at, updated_at)
+             SELECT printf('00000000-0000-4000-8000-%012d', i), {values}, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z' FROM n"
+        ))
+        .await;
+    }
+
+    let vehicles = clients::list_stock_vehicles(&api, "").await.unwrap();
+    let orders = workshop::list_board(&api).await.unwrap();
+    let distinct = |ids: Vec<&str>| ids.into_iter().collect::<std::collections::HashSet<_>>().len();
+    assert_eq!((vehicles.len(), distinct(vehicles.iter().map(|v| v.id.as_str()).collect())), (MANY, MANY));
+    assert_eq!((orders.len(), distinct(orders.iter().map(|o| o.id.as_str()).collect())), (MANY, MANY));
+    assert_eq!(clients::list_stock_vehicles(&api, "Honda").await.unwrap().len(), MANY, "a search too");
+}
