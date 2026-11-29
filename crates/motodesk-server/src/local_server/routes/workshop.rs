@@ -399,7 +399,7 @@ async fn show(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalRe
 }
 
 /// An order with its lines, as the connection sees it: inside a transaction, what it has written.
-async fn show_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
+pub(crate) async fn show_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row = sqlx::query_as::<_, OrderRow>(
         r#"
         SELECT w.id, w.sale_id, w.client_id, w.vehicle_id, w.received_at, w.promised_at,

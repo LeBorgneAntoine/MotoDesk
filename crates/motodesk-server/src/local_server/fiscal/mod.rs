@@ -348,7 +348,8 @@ pub async fn append(
     Ok(entry)
 }
 
-/// Queue a sealed entry for replication. Journal rows travel as inserts only.
+/// Queue a sealed entry for replication, in a transaction of its own. Where the entry is
+/// being written with other records, announce it with them: [`replicate_in_tx`].
 pub async fn replicate(
     pool: &SqlitePool,
     device_id: Uuid,
@@ -356,8 +357,23 @@ pub async fn replicate(
     entry: &FiscalEntry,
     links: &EntryLinks,
 ) -> LocalResult<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    replicate_in_tx(&mut tx, device_id, register, entry, links).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Queue a sealed entry for replication in the transaction that writes it. Journal rows travel
+/// as inserts only.
+pub async fn replicate_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    device_id: Uuid,
+    register: &Register,
+    entry: &FiscalEntry,
+    links: &EntryLinks,
+) -> LocalResult<()> {
     log_entry(
-        pool,
+        tx,
         device_id,
         &register.id.to_string(),
         register.company_id.as_deref(),
@@ -374,7 +390,7 @@ fn network_id(chain_hash: &str) -> Uuid {
 }
 
 async fn log_entry(
-    pool: &SqlitePool,
+    tx: &mut Transaction<'_, Sqlite>,
     device_id: Uuid,
     register_id: &str,
     company_id: Option<&str>,
@@ -399,8 +415,8 @@ async fn log_entry(
         "company_id": company_id,
     });
 
-    sync_log::append(
-        pool,
+    sync_log::append_in_tx(
+        tx,
         device_id,
         EntityType::FiscalEntry,
         network_id(&entry.chain_hash),
@@ -479,8 +495,9 @@ pub async fn announce_unsent(state: &SharedState) -> LocalResult<usize> {
             total_ttc_cents: row.total_ttc_cents,
             actor_id: row.actor_id,
         };
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
         log_entry(
-            &state.db,
+            &mut tx,
             device_id,
             &row.register_id,
             row.register_company.as_deref(),
@@ -488,6 +505,7 @@ pub async fn announce_unsent(state: &SharedState) -> LocalResult<usize> {
             &links,
         )
         .await?;
+        tx.commit().await?;
         announced += 1;
     }
     Ok(announced)

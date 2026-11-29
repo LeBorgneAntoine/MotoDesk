@@ -167,7 +167,7 @@ pub async fn announcements(state: &SharedState) -> i64 {
 pub async fn records(state: &SharedState) -> String {
     let mut all = String::new();
     for table in [
-        "app_settings", "categories", "clients", "doc_templates", "payments", "products", "sale_lines", "sales",
+        "app_settings", "categories", "clients", "doc_templates", "fiscal_journal", "payments", "pos_sessions", "products", "sale_lines", "sales",
         "stock_movements", "suppliers", "vehicles", "workshop_order_lines", "workshop_orders",
     ] {
         let columns: Vec<(String,)> = sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')"))
