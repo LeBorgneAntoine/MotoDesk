@@ -1,3 +1,4 @@
+use sha2::{Digest as _, Sha384};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -37,6 +38,7 @@ pub async fn init_pool(path: &Path) -> anyhow::Result<SqlitePool> {
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
+    accept_other_line_endings(pool, &MIGRATOR).await?;
     MIGRATOR.run(pool).await?;
     Ok(())
 }
@@ -84,10 +86,43 @@ async fn migrate_with(
             }
         }
     }
+    accept_other_line_endings(pool, migrator).await?;
     migrator
         .run(pool)
         .await
         .map_err(|e| crate::startup::StartupError::Migration(e.to_string()).into())
+}
+
+/// A database remembers each update it has had by a checksum of the exact bytes of its file, line
+/// endings included. Some were made by builds whose copy of a few files ended its lines with LF
+/// where this one has CRLF: the same statements under another checksum, which the updater refuses
+/// as "modified". Such a record is brought to this build's checksum. One that differs in anything
+/// else is left as it is, and still refused.
+async fn accept_other_line_endings(pool: &SqlitePool, migrator: &sqlx::migrate::Migrator) -> anyhow::Result<()> {
+    // A new database has no record of updates yet; whatever else is wrong, the updater says.
+    let Ok(applied) = sqlx::query_as::<_, (i64, Vec<u8>)>("SELECT version, checksum FROM _sqlx_migrations")
+        .fetch_all(pool)
+        .await
+    else {
+        return Ok(());
+    };
+    for (version, recorded) in applied {
+        let Some(migration) = migrator.iter().find(|m| m.version == version) else { continue };
+        if migration.checksum.as_ref() == recorded.as_slice() {
+            continue;
+        }
+        let lf = migration.sql.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        if [lf, crlf].iter().any(|text| Sha384::digest(text.as_bytes()).as_slice() == recorded.as_slice()) {
+            sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
+                .bind(migration.checksum.as_ref())
+                .bind(version)
+                .execute(pool)
+                .await?;
+            tracing::info!(version, "a database update recorded with other line endings was recognised");
+        }
+    }
+    Ok(())
 }
 
 async fn keep_copy_before_update(
@@ -557,6 +592,50 @@ mod migration_tests {
                 migration.version
             );
         }
+    }
+
+    /// Record `version` as a build whose file held `sql` would have.
+    async fn record_as(pool: &SqlitePool, version: i64, sql: &str) {
+        use sha2::Digest as _;
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
+            .bind(sha2::Sha384::digest(sql.as_bytes()).to_vec())
+            .bind(version)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// A database made by a build whose copy of some files ended its lines with LF: the same
+    /// statements, other checksums. One such refused to open, at "migration 16".
+    #[tokio::test]
+    async fn updates_recorded_with_other_line_endings_are_recognised() {
+        let dir = scratch();
+        let pool = database_at(&dir, 22).await;
+        for migration in MIGRATOR.iter().filter(|m| [16, 17, 18, 19, 21, 22].contains(&m.version)) {
+            record_as(&pool, migration.version, &migration.sql.replace("\r\n", "\n")).await;
+        }
+
+        migrate_safely(&pool, &dir).await.unwrap();
+
+        assert_eq!(applied_version(&pool).await, Some(latest_migration_version()));
+        healthy(&pool).await;
+        // Once recognised, it opens like any other.
+        migrate_safely(&pool, &dir).await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_update_whose_statements_differ_is_still_refused() {
+        let dir = scratch();
+        let pool = database_at(&dir, 22).await;
+        record_as(&pool, 16, "SELECT 1;\n").await;
+
+        let refused = migrate_safely(&pool, &dir).await.unwrap_err();
+
+        assert!(refused.to_string().contains("migration 16"), "{refused:#}");
+        assert_eq!(applied_version(&pool).await, Some(22), "nothing was applied");
+        pool.close().await;
     }
 
     #[tokio::test]
