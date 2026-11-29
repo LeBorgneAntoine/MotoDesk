@@ -596,12 +596,12 @@ impl Till {
         if self.busy {
             return;
         }
-        let (due, mode) = (self.due(), Self::config(cx).tpe_mode);
+        let due = self.due();
         self.busy = true;
         cx.notify();
         cx.api_in(
             window,
-            move |client| async move { pos::charge_card(&client, due, mode).await },
+            move |client| async move { pos::charge_card(&client, due).await },
             move |this, result, window, cx| {
                 this.busy = false;
                 match result {
@@ -618,7 +618,7 @@ impl Till {
                         }
                         None => toast::error(charge.reason.unwrap_or_else(|| "Paiement carte refusé".into()), window, cx),
                     },
-                    Err(error) => toast::error(humanize_error(&error, "Le terminal n'a pas répondu."), window, cx),
+                    Err(error) => toast::error(humanize_error(&error, "Le paiement par carte n'a pas pu être validé."), window, cx),
                 }
                 cx.notify();
             },
@@ -823,9 +823,8 @@ impl Till {
                 })),
             ),
             PayStep::Card => body.child(amount("À ENCAISSER PAR CARTE", due)).child(div().fs(m.fs_sm).text_color(c.text_muted).child(format!(
-                "Présentez {} au terminal ({}), puis validez quand le paiement est accepté.",
-                format::euros(due),
-                Self::config(cx).tpe_mode.short()
+                "Présentez {} au terminal, puis validez quand le paiement est accepté.",
+                format::euros(due)
             ))),
             PayStep::Cheque => {
                 body.child(amount("À ENCAISSER PAR CHÈQUE", due)).child(FormField::new("Émetteur (optionnel)").child(Input::new(&self.cheque_drawer)))

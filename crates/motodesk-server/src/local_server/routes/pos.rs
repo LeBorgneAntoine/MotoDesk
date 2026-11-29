@@ -1,4 +1,4 @@
-//! Till façade: atomic checkout, cashier sessions, drawer, ticket print, TPE.
+//! Till façade: atomic checkout, cashier sessions, drawer, ticket print, card confirmation.
 //!
 //! The journal stays the source of truth. These routes only compose the sales
 //! and fiscal primitives so a customer at the counter never waits on a
@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::local_server::credit;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::fiscal::{self, mentions, closures, EntryLinks};
-use crate::local_server::pos::{escpos, terminal};
+use crate::local_server::pos::escpos;
 use crate::local_server::routes::sales::{
     after_commit, after_sale_sealed, load_sale, seal_in_tx, write_lines, LineInputBody,
 };
@@ -735,12 +735,10 @@ fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, duplicata: bool
 #[derive(Debug, Deserialize)]
 pub struct ChargeBody {
     pub amount_cents: i64,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub force: Option<String>,
 }
 
+/// The cashier says the card terminal accepted this amount. The terminal is not wired to the PC
+/// (its protocol is licensed): what is recorded with the payment is that it was confirmed by hand.
 async fn charge_card(
     State(state): State<SharedState>,
     Json(body): Json<ChargeBody>,
@@ -749,18 +747,10 @@ async fn charge_card(
     // be refused, and the customer would have paid for a sale that is not recorded.
     let register = fiscal::current(&state).await?;
     fiscal::ensure_day_open(&state.db, register.id, &fiscal::business_day(Utc::now())).await?;
-
-    let mode = terminal::TerminalMode::parse(body.mode.as_deref().unwrap_or("simulator"));
-    let outcome = terminal::charge(mode, body.amount_cents, body.force.as_deref());
-    if matches!(outcome, terminal::ChargeOutcome::Accepted { .. }) {
-        Ok(Json(serde_json::to_value(outcome).unwrap_or(Value::Null)))
-    } else {
-        Err(LocalError::BadRequest(match outcome {
-            terminal::ChargeOutcome::Refused { reason } => reason,
-            terminal::ChargeOutcome::Timeout => "le terminal n'a pas répondu".into(),
-            terminal::ChargeOutcome::Accepted { .. } => unreachable!(),
-        }))
+    if body.amount_cents <= 0 {
+        return Err(LocalError::BadRequest("montant nul".into()));
     }
+    Ok(Json(json!({ "status": "accepted", "auth_ref": "MANUAL" })))
 }
 
 async fn held_tickets(State(state): State<SharedState>) -> LocalResult<Json<Value>> {
@@ -967,7 +957,7 @@ mod tests {
                 kind: None,
                 notes: None,
                 lines: helmet_and_service(),
-                payments: vec![cash(10_000), card(15_200, "SIM-15200")],
+                payments: vec![cash(10_000), card(15_200, "MANUAL")],
             }),
         )
         .await
@@ -1294,26 +1284,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_card_does_not_seal() {
+    async fn a_card_payment_of_nothing_is_refused() {
         let state = shop().await;
-        let refused = charge_card(
-            State(state.clone()),
-            Json(ChargeBody {
-                amount_cents: 2_520,
-                mode: Some("simulator".into()),
-                force: Some("refuse".into()),
-            }),
-        )
-        .await;
+        let refused = charge_card(State(state.clone()), charge(0)).await;
         assert!(matches!(refused, Err(LocalError::BadRequest(_))));
     }
 
     fn charge(amount: i64) -> Json<ChargeBody> {
-        Json(ChargeBody {
-            amount_cents: amount,
-            mode: Some("simulator".into()),
-            force: Some("accept".into()),
-        })
+        Json(ChargeBody { amount_cents: amount })
     }
 
     async fn sessions_opened(state: &SharedState) -> i64 {
