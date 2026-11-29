@@ -377,9 +377,11 @@ impl RenderOnce for Panel {
         let (stack_close, stack_expand, stack_spine) = (self.stack.clone(), self.stack.clone(), self.stack.clone());
         let spine_id = layer.id.clone();
 
+        // The icon, the title (with its subtitle, when it has one) and the buttons share one
+        // middle line: aligned by their tops, a title alone sat above the taller buttons.
         let head = row()
             .flex_none()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap(m.space_3)
             .py(m.space_3)
@@ -390,10 +392,10 @@ impl RenderOnce for Panel {
             .child(
                 row()
                     .min_w_0()
-                    .items_start()
+                    .items_center()
                     .gap(m.space_3)
                     .when_some(layer.icon, |this, icon| {
-                        this.child(div().mt(px(2.)).child(Icon::new(icon).lg().color(c.accent)))
+                        this.child(div().flex_none().child(Icon::new(icon).lg().color(c.accent)))
                     })
                     .child(
                         col()
