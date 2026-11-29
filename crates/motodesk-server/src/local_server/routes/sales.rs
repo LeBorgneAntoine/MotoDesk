@@ -495,7 +495,6 @@ pub(crate) async fn validate(
         None,
     )
     .await?;
-    after_commit("the follow-ups of the sale", after_sale_sealed(&state, id)).await;
     Ok(Json(sealed))
 }
 
@@ -705,33 +704,21 @@ pub(crate) async fn credit_note(
     )
     .await?;
     let reopened = reopen_orders_if_cancelled(&mut tx, id, &original, &now).await?;
-    tx.commit().await?;
 
-    // From here the credit note is sealed: see `after_commit`.
-    after_commit("announce the journal entry", fiscal::replicate(&state.db, device_id, &register, &lot.entry, &lot.links)).await;
-    let sealed = after_commit("read the credit note back", load_sale(&state, note_id)).await;
-    if let Some(sealed) = &sealed {
-        after_commit("announce the credit note", sync_log::append(&state.db, device_id, EntityType::Sale, note_id, OpKind::Insert, sealed.clone(), None)).await;
-    }
+    // The credit note, its journal entry, what it moves and their announcements: all kept, or
+    // none.
+    fiscal::replicate_in_tx(&mut tx, device_id, &register, &lot.entry, &lot.links).await?;
+    let sealed = load_sale_on(&mut tx, note_id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Sale, note_id, OpKind::Insert, sealed.clone(), None).await?;
     // After the credit note itself, which the movements refer to.
-    after_commit("announce the stock movements", emit_stock_movements(&state, note_id)).await;
+    emit_stock_movements_in_tx(&mut tx, device_id, note_id).await?;
     for order_id in reopened {
-        if let Ok(payload) = crate::local_server::routes::workshop::show_payload(&state, order_id).await {
-            let _ = sync_log::append(
-                &state.db,
-                device_id,
-                EntityType::WorkshopOrder,
-                order_id,
-                OpKind::Update,
-                payload,
-                None,
-            )
-            .await;
-        }
+        let payload = crate::local_server::routes::workshop::show_on(&mut tx, order_id).await?;
+        sync_log::append_in_tx(&mut tx, device_id, EntityType::WorkshopOrder, order_id, OpKind::Update, payload, None).await?;
     }
+    tx.commit().await?;
     state.notify_sync();
 
-    let sealed = sealed.unwrap_or_else(|| json!({ "id": note_id.to_string(), "reference": lot.reference, "status": "credit_note", "document_kind": "credit_note" }));
     Ok((StatusCode::CREATED, Json(sealed)))
 }
 
@@ -874,9 +861,10 @@ async fn credit_source(
     Ok(source)
 }
 
-/// A step that follows a committed record: telling the other PCs, reading the row back, the
-/// stock and workshop follow-ups. The record exists whatever happens here, so a failure is
-/// logged and never answered to the caller, who would record the same thing a second time.
+/// A step that follows a committed record, such as reading a row back. The record exists
+/// whatever happens here, so a failure is logged and never answered to the caller, who would
+/// record the same thing a second time. Telling the other PCs is not such a step: it is saved
+/// with the record (`sync_log::append_in_tx`).
 pub(crate) async fn after_commit<T, E: std::fmt::Display>(
     step: &str,
     work: impl std::future::Future<Output = Result<T, E>>,
@@ -917,17 +905,17 @@ pub(crate) async fn seal_document(
         actor,
     )
     .await?;
-    tx.commit().await?;
 
-    // From here the document is sealed: see `after_commit`.
-    after_commit("announce the journal entry", fiscal::replicate(&state.db, device_id, register, &lot.entry, &lot.links)).await;
-    let sale = after_commit("read the document back", load_sale(state, id)).await;
-    if let Some(sale) = &sale {
-        after_commit("announce the document", sync_log::append(&state.db, device_id, EntityType::Sale, id, OpKind::Update, sale.clone(), None)).await;
-    }
+    // The document, its journal entry, what follows from it and their announcements: all kept,
+    // or none.
+    fiscal::replicate_in_tx(&mut tx, device_id, register, &lot.entry, &lot.links).await?;
+    let sale = load_sale_on(&mut tx, id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Sale, id, OpKind::Update, sale.clone(), None).await?;
+    after_sale_sealed_in_tx(&mut tx, device_id, id).await?;
+    tx.commit().await?;
     state.notify_sync();
 
-    Ok(sale.unwrap_or_else(|| json!({ "id": id.to_string(), "reference": lot.reference, "status": kind.as_str(), "document_kind": kind.as_str() })))
+    Ok(sale)
 }
 
 pub(crate) struct SealedLot {
@@ -1130,16 +1118,21 @@ pub(crate) async fn assert_vehicle_matches_sale(
     Ok(())
 }
 
-/// After a seal: mark the OR invoiced, transfer a stock bike to the buyer.
-pub(crate) async fn after_sale_sealed(state: &SharedState, sale_id: Uuid) -> LocalResult<()> {
+/// After a seal: mark the OR invoiced, transfer a stock bike to the buyer. In the seal's own
+/// transaction: a document sealed without them showed an order still to be billed, or a bike
+/// still for sale.
+pub(crate) async fn after_sale_sealed_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: Uuid,
+    sale_id: Uuid,
+) -> LocalResult<()> {
     let now = Utc::now().to_rfc3339();
-    let device_id = state.device_id().await?;
 
     let orders: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM workshop_orders WHERE sale_id = $1 AND deleted_at IS NULL AND status != 'invoiced'",
     )
     .bind(sale_id.to_string())
-    .fetch_all(&state.db)
+    .fetch_all(&mut **tx)
     .await?;
     sqlx::query(
         r#"
@@ -1150,27 +1143,15 @@ pub(crate) async fn after_sale_sealed(state: &SharedState, sale_id: Uuid) -> Loc
     )
     .bind(sale_id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut **tx)
     .await?;
     // Status changes made as a side effect of sealing are changes like any other:
     // left out of the change log they never reached the other PCs, which went on
     // showing the order as open (and billable again).
     for (order_id,) in orders {
         if let Ok(order_uuid) = Uuid::parse_str(&order_id) {
-            if let Ok(payload) =
-                crate::local_server::routes::workshop::show_payload(state, order_uuid).await
-            {
-                let _ = sync_log::append(
-                    &state.db,
-                    device_id,
-                    EntityType::WorkshopOrder,
-                    order_uuid,
-                    OpKind::Update,
-                    payload,
-                    None,
-                )
-                .await;
-            }
+            let payload = crate::local_server::routes::workshop::show_on(tx, order_uuid).await?;
+            sync_log::append_in_tx(tx, device_id, EntityType::WorkshopOrder, order_uuid, OpKind::Update, payload, None).await?;
         }
     }
 
@@ -1178,10 +1159,10 @@ pub(crate) async fn after_sale_sealed(state: &SharedState, sale_id: Uuid) -> Loc
         "SELECT vehicle_id, client_id FROM sales WHERE id = $1",
     )
     .bind(sale_id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut **tx)
     .await?;
     if let Some((Some(vid), Some(cid))) = pair {
-        sqlx::query(
+        let moved = sqlx::query(
             r#"
             UPDATE vehicles
             SET is_stock = 0, client_id = $2, updated_at = $3, row_version = row_version + 1
@@ -1191,50 +1172,39 @@ pub(crate) async fn after_sale_sealed(state: &SharedState, sale_id: Uuid) -> Loc
         .bind(&vid)
         .bind(&cid)
         .bind(&now)
-        .execute(&state.db)
+        .execute(&mut **tx)
         .await?;
-        if let Ok(vehicle_uuid) = Uuid::parse_str(&vid) {
-            if let Ok(payload) =
-                crate::local_server::routes::clients::load_vehicle(state, vehicle_uuid).await
-            {
-                let _ = sync_log::append(
-                    &state.db,
-                    device_id,
-                    EntityType::Vehicle,
-                    vehicle_uuid,
-                    OpKind::Update,
-                    payload,
-                    None,
-                )
-                .await;
-            }
+        // Only a bike that changed hands is news: an invoice for work on a customer's own
+        // bike leaves it as it is.
+        if let (1, Ok(vehicle_uuid)) = (moved.rows_affected(), Uuid::parse_str(&vid)) {
+            let payload = crate::local_server::routes::clients::load_vehicle_on(tx, vehicle_uuid).await?;
+            sync_log::append_in_tx(tx, device_id, EntityType::Vehicle, vehicle_uuid, OpKind::Update, payload, None).await?;
         }
     }
-    emit_stock_movements(state, sale_id).await?;
-    Ok(())
+    emit_stock_movements_in_tx(tx, device_id, sale_id).await
 }
 
 /// Tell the other devices about the stock a document moved. The stock of a product
 /// is the sum of its movements: a sale made on one PC used to change that PC's
 /// shelf only, and every other PC went on showing the old figure. A receiver adds
 /// the movement once (it knows it by its id) and so lands on the same number.
-pub(crate) async fn emit_stock_movements(state: &SharedState, sale_id: Uuid) -> LocalResult<()> {
+pub(crate) async fn emit_stock_movements_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    device_id: Uuid,
+    sale_id: Uuid,
+) -> LocalResult<()> {
     type Row = (String, String, Option<String>, String, i64, Option<i64>, Option<String>, String, String);
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT id, product_id, supplier_id, kind, quantity_milli, unit_cost_ht_cents, reason, created_at, updated_at
            FROM stock_movements WHERE sale_id = $1 AND deleted_at IS NULL",
     )
     .bind(sale_id.to_string())
-    .fetch_all(&state.db)
+    .fetch_all(&mut **tx)
     .await?;
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let device_id = state.device_id().await?;
     for (id, product_id, supplier_id, kind, qty, cost, reason, created_at, updated_at) in rows {
         let Ok(movement_id) = Uuid::parse_str(&id) else { continue };
-        let _ = sync_log::append(
-            &state.db,
+        sync_log::append_in_tx(
+            tx,
             device_id,
             EntityType::StockMovement,
             movement_id,
@@ -1412,16 +1382,13 @@ async fn add_payment(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
 
-    // From here the money is recorded: see `after_commit`.
-    after_commit("announce the journal entry", fiscal::replicate(&state.db, device_id, &register, &entry, &links)).await;
-    let payment = after_commit("read the payment back", load_payment(&state, payment_id)).await;
-    if let Some(payment) = &payment {
-        after_commit("announce the payment", sync_log::append(&state.db, device_id, EntityType::Payment, payment_id, OpKind::Insert, payment.clone(), None)).await;
-    }
+    // The money, its journal entry and their announcements: all kept, or none.
+    fiscal::replicate_in_tx(&mut tx, device_id, &register, &entry, &links).await?;
+    let payment = load_payment_on(&mut tx, payment_id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Payment, payment_id, OpKind::Insert, payment.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
-    let payment = payment.unwrap_or_else(|| json!({ "id": payment_id.to_string(), "sale_id": id.to_string(), "amount_cents": body.amount_cents }));
 
     Ok((StatusCode::CREATED, Json(payment)))
 }
@@ -1443,7 +1410,7 @@ fn format_cents(cents: i64) -> String {
 
 /// Cancel a receipt entered in error by recording its opposite, never by
 /// deleting it: § 90 again.
-async fn reverse_payment(
+pub(crate) async fn reverse_payment(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
@@ -1552,16 +1519,13 @@ async fn reverse_payment(
     .bind(&now_s)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
-    // From here the reversal is recorded: see `after_commit`.
-    after_commit("announce the journal entry", fiscal::replicate(&state.db, device_id, &register, &entry, &links)).await;
-    let payment = after_commit("read the reversal back", load_payment(&state, reversal_id)).await;
-    if let Some(payment) = &payment {
-        after_commit("announce the reversal", sync_log::append(&state.db, device_id, EntityType::Payment, reversal_id, OpKind::Insert, payment.clone(), None)).await;
-    }
+    // The reversal, its journal entry and their announcements: all kept, or none.
+    fiscal::replicate_in_tx(&mut tx, device_id, &register, &entry, &links).await?;
+    let payment = load_payment_on(&mut tx, reversal_id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Payment, reversal_id, OpKind::Insert, payment.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
-    let payment = payment.unwrap_or_else(|| json!({ "id": reversal_id.to_string(), "amount_cents": amount }));
 
     Ok((StatusCode::CREATED, Json(payment)))
 }
@@ -1645,6 +1609,7 @@ pub(crate) async fn reprint(
         actor_id: actor.clone(),
     };
 
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let entry = fiscal::append(
         &mut tx,
@@ -1664,12 +1629,8 @@ pub(crate) async fn reprint(
         links.clone(),
     )
     .await?;
+    fiscal::replicate_in_tx(&mut tx, device_id, &register, &entry, &links).await?;
     tx.commit().await?;
-
-    // From here the copy is journalled: see `after_commit`.
-    if let Some(device_id) = after_commit("find this PC", state.device_id()).await {
-        after_commit("announce the journal entry", fiscal::replicate(&state.db, device_id, &register, &entry, &links)).await;
-    }
     state.notify_sync();
 
     Ok(json!({
@@ -1931,6 +1892,10 @@ pub(crate) async fn load_sale_on(conn: &mut sqlx::SqliteConnection, id: Uuid) ->
 }
 
 pub(crate) async fn load_payment(state: &SharedState, id: Uuid) -> LocalResult<Value> {
+    load_payment_on(&mut *state.db.acquire().await?, id).await
+}
+
+pub(crate) async fn load_payment_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: Option<PaymentRow> = sqlx::query_as(
         r#"
         SELECT p.id, p.sale_id, p.client_id, p.paid_at, p.amount_cents,
@@ -1941,7 +1906,7 @@ pub(crate) async fn load_payment(state: &SharedState, id: Uuid) -> LocalResult<V
         "#,
     )
     .bind(id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(conn)
     .await?;
     Ok(row.ok_or(LocalError::NotFound)?.into_json())
 }
@@ -2026,6 +1991,7 @@ impl PaymentRow {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::local_server::test_support::{break_announcements, mend_announcements, records};
     use crate::local_server::test_support::shop;
 
     pub(crate) fn helmet_and_service() -> Vec<LineInputBody> {
@@ -3477,38 +3443,29 @@ pub(crate) mod tests {
         assert!(matches!(err, LocalError::BadRequest(_)));
     }
 
-    /// Once a document or a payment is committed, whatever fails afterwards must not be answered
-    /// as a failure: the person at the keyboard would record it a second time. The change log is
-    /// made to refuse every write here, as a database locked by another PC's changes would.
+    /// A document or a payment and what tells the other PCs of it are kept together. When the
+    /// telling fails (a full disk), nothing is kept and the answer says so: the person at the
+    /// keyboard records it again, once.
     #[tokio::test]
-    async fn what_is_recorded_is_never_answered_as_failed() {
+    async fn what_cannot_be_announced_is_not_recorded() {
         let state = shop().await;
         let paid = draft_with(&state, vec![shelf_line("Casque", 12_000, 1_000)]).await;
         let _ = validate(State(state.clone()), Path(paid)).await.unwrap();
+        let earlier = try_pay(&state, paid, 1_000, "cash").await.unwrap();
+        let earlier_id = Uuid::parse_str(earlier["id"].as_str().unwrap()).unwrap();
         let sealed_later = draft_with(&state, vec![shelf_line("Chaîne", 4_000, 1_000)]).await;
 
-        sqlx::query("CREATE TRIGGER broken_change_log BEFORE INSERT ON change_log BEGIN SELECT RAISE(ABORT, 'broken on purpose'); END")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        break_announcements(&state).await;
+        let before = records(&state).await;
+        assert!(validate(State(state.clone()), Path(sealed_later)).await.is_err());
+        assert!(try_pay(&state, paid, 2_000, "cash").await.is_err());
+        assert!(reverse_payment(State(state.clone()), Path(earlier_id)).await.is_err());
+        assert!(credit(&state, paid, vec![]).await.is_err());
+        assert!(reprint(State(state.clone()), Path(paid)).await.is_err());
+        assert_eq!(records(&state).await, before);
 
-        let Json(invoice) = validate(State(state.clone()), Path(sealed_later)).await.expect("the invoice is sealed");
-        assert!(invoice["locked_at"].is_string());
-
-        let payment = try_pay(&state, paid, 12_000, "cash").await.expect("the payment is recorded");
-        assert_eq!(payment["amount_cents"], 12_000);
-        let payment_id = Uuid::parse_str(payment["id"].as_str().unwrap()).unwrap();
-
-        let (_, Json(reversal)) = reverse_payment(State(state.clone()), Path(payment_id)).await.expect("the reversal is recorded");
-        assert_eq!(reversal["amount_cents"], -12_000);
-
-        let note = credit(&state, paid, vec![]).await.expect("the credit note is sealed");
-        assert!(note["locked_at"].is_string());
-
-        let Json(copy) = reprint(State(state.clone()), Path(sealed_later)).await.expect("the reprint is journalled");
-        assert_eq!(copy["copy_number"], 1);
-
-        let (payments,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM payments").fetch_one(&state.db).await.unwrap();
-        assert_eq!(payments, 2, "one payment and its reversal, each recorded once");
+        mend_announcements(&state).await;
+        let Json(invoice) = validate(State(state.clone()), Path(sealed_later)).await.unwrap();
+        assert!(invoice["reference"].as_str().unwrap().ends_with("00002"), "no number was used up: {}", invoice["reference"]);
     }
 }

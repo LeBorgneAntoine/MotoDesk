@@ -447,3 +447,34 @@ async fn a_reset_left_waiting_by_an_earlier_version_goes_through() {
     assert_eq!(city(&b).await.as_deref(), Some("Vannes"));
     assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0);
 }
+
+/// « Payée » is not sent with the payment, and a sealed document takes no later change: the
+/// other PC works it out from what it holds. It used to go on showing the invoice as unpaid.
+#[tokio::test]
+async fn an_invoice_paid_on_one_pc_is_paid_on_the_other_until_the_payment_is_taken_back() {
+    use crate::local_server::routes::sales::tests::{new_draft, pay, seal};
+    use crate::local_server::routes::sales::reverse_payment;
+
+    let (a, peer_a, b) = two_pcs().await;
+    let id = new_draft(&a).await;
+    let sale = seal(&a, id).await;
+    let total = sale["total_ttc_cents"].as_i64().unwrap();
+    let status_on_b = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM sales").fetch_one(&b.db).await.unwrap()
+    };
+
+    pay(&a, id, total - 100, "cash").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(status_on_b().await, "invoice", "part paid is not paid");
+
+    let last = pay(&a, id, 100, "cash").await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(status_on_b().await, "paid");
+
+    let last_id = Uuid::parse_str(last["id"].as_str().unwrap()).unwrap();
+    let _ = reverse_payment(State(a.clone()), Path(last_id)).await.unwrap();
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(status_on_b().await, "invoice");
+    assert_eq!(refused(&b).await, Vec::<String>::new());
+}
+

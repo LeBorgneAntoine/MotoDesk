@@ -758,7 +758,7 @@ pub(crate) async fn load_vehicle(state: &SharedState, id: Uuid) -> LocalResult<V
     load_vehicle_on(&mut *state.db.acquire().await?, id).await
 }
 
-async fn load_vehicle_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
+pub(crate) async fn load_vehicle_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: VehicleRow = sqlx::query_as(
         r#"
         SELECT id, client_id, vehicle_type, make, model, year, cylinder_capacity,

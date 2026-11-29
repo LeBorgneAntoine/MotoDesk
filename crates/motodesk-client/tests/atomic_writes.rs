@@ -6,8 +6,9 @@
 
 use motodesk_client::clients::{self, ClientInput, VehicleInput, VehicleSellInput};
 use motodesk_client::local_account::{self, SetupPayload};
+use motodesk_client::pos::{self, Checkout, PosDocument, PosPayment};
 use motodesk_client::products::{self, CategoryInput, ProductInput, VariantInput};
-use motodesk_client::sales::{self, DraftStatus, SaleInput, SaleLineInput};
+use motodesk_client::sales::{self, DraftStatus, PaymentInput, SaleInput, SaleLineInput};
 use motodesk_client::stock::{self, MovementInput, MovementKind, SupplierInput};
 use motodesk_client::templates::{self, TemplateInput, TemplateKind};
 use motodesk_client::workshop::{self, NewOrder, OrderEdit, Step, WorkshopLineInput};
@@ -38,6 +39,14 @@ struct Shop {
     order: String,
     order_to_invoice: String,
     order_to_delete: String,
+    /// A draft that moves stock and hands a stock bike to its buyer once sealed.
+    sale_to_validate: String,
+    /// The draft invoice of a repair order: sealing it marks the order billed.
+    order_invoice: String,
+    sale_to_credit: String,
+    sale_to_pay: String,
+    sale_to_reprint: String,
+    payment_to_reverse: String,
 }
 
 fn customer(name: &str) -> ClientInput {
@@ -111,6 +120,28 @@ async fn furnish(api: &Client) -> Shop {
     workshop::update(api, &order_to_invoice, &edit("Pneus")).await.unwrap();
     let order_to_delete = workshop::create(api, &order("Annulé")).await.unwrap().id;
     settings::set(api, "contact.city", &serde_json::json!("Rennes")).await.unwrap();
+
+    let bike_to_invoice = clients::create_stock_vehicle(api, &bike("à facturer")).await.unwrap().id;
+    let sale_to_validate = sales::create(
+        api,
+        &SaleInput {
+            client_id: Some(client.clone()),
+            vehicle_id: Some(bike_to_invoice),
+            lines: vec![shelf_line(&product_id)],
+            ..document(DraftStatus::Draft)
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let order_billed = workshop::create(api, &order("Chaîne")).await.unwrap().id;
+    workshop::update(api, &order_billed, &edit("Chaîne")).await.unwrap();
+    let order_invoice = workshop::invoice(api, &order_billed).await.unwrap().id;
+    let sale_to_credit = sealed(api, &product_id).await;
+    let sale_to_pay = sealed(api, &product_id).await;
+    let sale_to_reprint = sealed(api, &product_id).await;
+    let paid = sealed(api, &product_id).await;
+    let payment_to_reverse = sales::add_payment(api, &paid, &money(1_000)).await.unwrap().id;
     Shop {
         client,
         client_to_delete,
@@ -132,7 +163,29 @@ async fn furnish(api: &Client) -> Shop {
         order: order_id,
         order_to_invoice,
         order_to_delete,
+        sale_to_validate,
+        order_invoice,
+        sale_to_credit,
+        sale_to_pay,
+        sale_to_reprint,
+        payment_to_reverse,
     }
+}
+
+/// What the shop sells from its shelves: selling it moves its stock.
+fn shelf_line(product: &str) -> SaleLineInput {
+    SaleLineInput { product_id: Some(product.to_string()), ..line() }
+}
+
+fn money(amount_cents: i64) -> PaymentInput {
+    PaymentInput { amount_cents, method: "cash".into(), ..Default::default() }
+}
+
+/// An invoice already sealed, to be paid, credited or printed.
+async fn sealed(api: &Client, product: &str) -> String {
+    let id = sales::create(api, &SaleInput { lines: vec![shelf_line(product)], ..document(DraftStatus::Draft) }).await.unwrap().id;
+    sales::validate(api, &id).await.unwrap();
+    id
 }
 
 fn edit(label: &str) -> OrderEdit {
@@ -161,6 +214,8 @@ const WRITES: &[&str] = &[
     "sale.create", "sale.update", "quote.issue", "quote.convert",
     "order.create", "order.update", "order.step", "order.from_quote", "order.invoice",
     "bike.sell",
+    "sale.validate", "order.bill_seal", "sale.pay", "payment.reverse", "sale.credit_note", "sale.reprint",
+    "till.open", "till.checkout", "till.drawer", "till.close",
     "setting.reset", "client.delete", "vehicle.delete", "category.delete", "product.delete",
     "template.delete", "sale.delete", "order.delete",
 ];
@@ -203,6 +258,16 @@ async fn write(api: &Client, shop: &Shop, which: &str) -> ApiResult<()> {
         "vehicle.delete" => clients::delete_vehicle(api, &shop.vehicle_to_delete).await.map(drop),
         "category.delete" => products::delete_category(api, &shop.category_to_delete).await.map(drop),
         "product.delete" => products::delete(api, &shop.product_to_delete).await.map(drop),
+        "sale.validate" => sales::validate(api, &shop.sale_to_validate).await.map(drop),
+        "order.bill_seal" => sales::validate(api, &shop.order_invoice).await.map(drop),
+        "sale.pay" => sales::add_payment(api, &shop.sale_to_pay, &money(1_000)).await.map(drop),
+        "payment.reverse" => sales::reverse_payment(api, &shop.payment_to_reverse).await.map(drop),
+        "sale.credit_note" => sales::create_credit_note(api, &shop.sale_to_credit).await.map(drop),
+        "sale.reprint" => sales::log_reprint(api, &shop.sale_to_reprint).await.map(drop),
+        "till.open" => pos::open_session(api, 10_000).await.map(drop),
+        "till.checkout" => pos::checkout(api, &Checkout { client_id: None, kind: PosDocument::Receipt, lines: vec![shelf_line(&shop.product)], payments: vec![PosPayment { amount_cents: 100_000, method: "cash", ..Default::default() }] }).await.map(drop),
+        "till.drawer" => pos::open_drawer(api).await,
+        "till.close" => pos::close_session(api, 10_000, false).await.map(drop),
         other => panic!("no such write: {other}"),
     }
 }

@@ -639,6 +639,8 @@ pub(crate) async fn persist_snapshot_with(
             .execute(&mut **tx)
             .await?;
             apply_embedded_sale_lines(tx, &pid, p, &now).await?;
+            // Its payments may have arrived before it.
+            settle_status(tx, &pid).await?;
         }
         EntityType::Payment => {
             sqlx::query(
@@ -691,6 +693,9 @@ pub(crate) async fn persist_snapshot_with(
             .bind(p.get("reverses_payment_id").and_then(|v| v.as_str()))
             .execute(&mut **tx)
             .await?;
+            if let Some(sale_id) = p.get("sale_id").and_then(|v| v.as_str()) {
+                settle_status(tx, sale_id).await?;
+            }
         }
         EntityType::FiscalEntry => {
             // Insert or nothing. A replicated journal row is accepted once and
@@ -872,6 +877,39 @@ async fn adopt_declared_key(
     .bind(register_id)
     .bind(key)
     .bind(inner.get("key_store").and_then(|v| v.as_str()))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// A sealed document takes no change from another PC, so « Payée » never travels on it. It is
+/// worked out here from the payments this PC holds, by the rule of the PC that took them: paid
+/// when nothing is left to collect, open again when a payment was taken back.
+async fn settle_status(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, sale_id: &str) -> anyhow::Result<()> {
+    // What is left to collect: the document, less what credit notes took back and what was paid.
+    const LEFT: &str = "COALESCE(total_ttc_cents, 0)
+        + COALESCE((SELECT SUM(c.total_ttc_cents) FROM sales c
+                     WHERE c.corrects_sale_id = sales.id AND c.locked_at IS NOT NULL AND c.deleted_at IS NULL), 0)
+        - COALESCE((SELECT SUM(p.amount_cents) FROM payments p
+                     WHERE p.sale_id = sales.id AND p.deleted_at IS NULL), 0)";
+    sqlx::query(&format!(
+        "UPDATE sales SET status = 'paid'
+          WHERE id = $1 AND locked_at IS NOT NULL AND status IN ('invoice', 'receipt')
+            AND EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = sales.id AND p.deleted_at IS NULL)
+            AND {LEFT} <= 0"
+    ))
+    .bind(sale_id)
+    .execute(&mut **tx)
+    .await?;
+    // Only for a payment taken back: a ticket paid in two ways arrives « Payée » before both.
+    sqlx::query(&format!(
+        "UPDATE sales SET status = CASE document_kind WHEN 'receipt' THEN 'receipt' ELSE 'invoice' END
+          WHERE id = $1 AND locked_at IS NOT NULL AND status = 'paid'
+            AND EXISTS (SELECT 1 FROM payments p
+                         WHERE p.sale_id = sales.id AND p.deleted_at IS NULL AND p.reverses_payment_id IS NOT NULL)
+            AND {LEFT} > 0"
+    ))
+    .bind(sale_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
