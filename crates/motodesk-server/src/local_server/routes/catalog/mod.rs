@@ -133,17 +133,17 @@ async fn categories_show(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<Json<Value>> {
-    let row = find_category(&state, &id.to_string()).await?;
+    let row = find_category(&state.db, &id.to_string()).await?;
     Ok(Json(category_to_json(&row)))
 }
 
-async fn find_category(state: &SharedState, id: &str) -> LocalResult<CategoryRow> {
+async fn find_category<'e>(db: impl sqlx::SqliteExecutor<'e>, id: &str) -> LocalResult<CategoryRow> {
     let row: CategoryRow = sqlx::query_as(
         r#"SELECT id, name, slug, position, created_at, updated_at
            FROM categories WHERE id = $1 AND deleted_at IS NULL"#,
     )
     .bind(id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await?
     .ok_or(LocalError::NotFound)?;
     Ok(row)
@@ -159,6 +159,8 @@ async fn categories_create(
     let slug = slugify(&name);
     let position = body.position.unwrap_or(100);
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO categories (id, name, slug, position, created_at, updated_at, row_version, field_meta)
            VALUES ($1, $2, $3, $4, $5, $6, 1, '{}')"#,
@@ -169,15 +171,14 @@ async fn categories_create(
     .bind(position)
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_category(&state, &id.to_string()).await?;
+    let row = find_category(&mut *tx, &id.to_string()).await?;
     let payload = category_to_json(&row);
 
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Category,
         id,
@@ -186,6 +187,7 @@ async fn categories_create(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
 
     Ok((StatusCode::CREATED, Json(payload)))
@@ -196,12 +198,14 @@ async fn categories_update(
     Path(id): Path<Uuid>,
     Json(body): Json<CategoryInput>,
 ) -> LocalResult<Json<Value>> {
-    let existing = find_category(&state, &id.to_string()).await?;
+    let existing = find_category(&state.db, &id.to_string()).await?;
     let name = body.name.trim().to_string();
     let slug = slugify(&name);
     let position = body.position.unwrap_or(existing.position);
     let now = Utc::now().to_rfc3339();
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"UPDATE categories
            SET name = $2, slug = $3, position = $4, updated_at = $5,
@@ -213,15 +217,14 @@ async fn categories_update(
     .bind(&slug)
     .bind(position)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_category(&state, &id.to_string()).await?;
+    let row = find_category(&mut *tx, &id.to_string()).await?;
     let payload = category_to_json(&row);
 
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Category,
         id,
@@ -230,6 +233,7 @@ async fn categories_update(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }
@@ -239,6 +243,8 @@ async fn categories_delete(
     Path(id): Path<Uuid>,
 ) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // The name and slug are UNIQUE across deleted rows too: free them so the
     // category can be created again (the suffix keeps the old row identifiable).
     let r = sqlx::query(
@@ -249,14 +255,13 @@ async fn categories_delete(
     )
     .bind(id.to_string())
             .bind(&now)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Category,
         id,
@@ -265,6 +270,7 @@ async fn categories_delete(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -592,7 +598,7 @@ async fn products_show(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<Json<Value>> {
-    let row = find_product(&state, &id.to_string()).await?;
+    let row = find_product(&state.db, &id.to_string()).await?;
     Ok(Json(product_to_json(&row)))
 }
 
@@ -613,11 +619,11 @@ pub(crate) async fn products_by_sku(
     Ok(Json(product_to_json(&row)))
 }
 
-async fn find_product(state: &SharedState, id: &str) -> LocalResult<ProductRow> {
+async fn find_product<'e>(db: impl sqlx::SqliteExecutor<'e>, id: &str) -> LocalResult<ProductRow> {
     let sql = format!("SELECT {PRODUCT_COLS} FROM products WHERE id = $1 AND deleted_at IS NULL");
     let row: ProductRow = sqlx::query_as(&sql)
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await?
         .ok_or(LocalError::NotFound)?;
     Ok(row)
@@ -627,7 +633,7 @@ async fn products_variants_list(
     State(state): State<SharedState>,
     Path(id): Path<Uuid>,
 ) -> LocalResult<Json<Vec<Value>>> {
-    let source = find_product(&state, &id.to_string()).await?;
+    let source = find_product(&state.db, &id.to_string()).await?;
     let parent_id = source.parent_id.clone().unwrap_or_else(|| source.id.clone());
     let q = ProductListQuery {
         parent_id: Some(parent_id),
@@ -642,12 +648,12 @@ async fn products_create_variant(
     Path(id): Path<Uuid>,
     Json(body): Json<VariantInput>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
-    let source = find_product(&state, &id.to_string()).await?;
+    let source = find_product(&state.db, &id.to_string()).await?;
     let parent_id = source.parent_id.clone().unwrap_or_else(|| source.id.clone());
     let parent = if parent_id == source.id {
         source.clone()
     } else {
-        find_product(&state, &parent_id).await?
+        find_product(&state.db, &parent_id).await?
     };
 
     let attrs_json = json!(body
@@ -760,6 +766,8 @@ async fn products_create(
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO products (
             id, category_id, name, sku, brand, description, unit, is_service,
@@ -797,15 +805,14 @@ async fn products_create(
     .bind(encode_variant_attrs(&body.variant_attrs))
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = find_product(&state, &id.to_string()).await?;
+    let row = find_product(&mut *tx, &id.to_string()).await?;
     let payload = product_to_json(&row);
 
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Product,
         id,
@@ -814,6 +821,7 @@ async fn products_create(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
 }
@@ -824,9 +832,10 @@ async fn products_update(
     Json(body): Json<ProductInput>,
 ) -> LocalResult<Json<Value>> {
     check_product(&body)?;
-    let existing = find_product(&state, &id.to_string()).await?;
+    let existing = find_product(&state.db, &id.to_string()).await?;
     let now = Utc::now().to_rfc3339();
 
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // The stock is whatever the shelf holds *now*. A form opened earlier carries the
     // number it saw then, and writing that back silently erased every sale and
@@ -918,16 +927,14 @@ async fn products_update(
     .bind(encode_variant_attrs(&body.variant_attrs))
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
-    let row = find_product(&state, &id.to_string()).await?;
+    let row = find_product(&mut *tx, &id.to_string()).await?;
     let payload = product_to_json(&row);
 
-    let device_id = state.device_id().await?;
     if let Some(movement) = correction {
         if let Some(mid) = movement["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) {
-            let _ = sync_log::append(
-                &state.db,
+            let _ = sync_log::append_in_tx(
+                &mut tx,
                 device_id,
                 EntityType::StockMovement,
                 mid,
@@ -938,8 +945,8 @@ async fn products_update(
             .await?;
         }
     }
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Product,
         id,
@@ -948,6 +955,7 @@ async fn products_update(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }
@@ -957,6 +965,8 @@ async fn products_delete(
     Path(id): Path<Uuid>,
 ) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // SKU and VIN are UNIQUE across deleted rows too: free them so the same
     // reference can be used again, keeping the old row identifiable.
     let r = sqlx::query(
@@ -967,14 +977,13 @@ async fn products_delete(
     )
     .bind(id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Product,
         id,
@@ -983,6 +992,7 @@ async fn products_delete(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1079,6 +1089,7 @@ pub(crate) async fn settings_put(
             return Err(LocalError::Forbidden);
         }
         let before = fiscal_settings_before(&state, obj.keys().map(String::as_str)).await;
+        let device_id = state.device_id().await?;
         let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
         let mut changed = std::collections::HashSet::new();
         for (k, v) in obj {
@@ -1091,16 +1102,11 @@ pub(crate) async fn settings_put(
                 "updated_at": now,
             }));
         }
-        tx.commit().await?;
-        for (k, v) in obj {
-            journal_fiscal_setting(&state, k, before.get(k.as_str()), v).await;
-        }
-        let device_id = state.device_id().await?;
         for item in &out {
             if let Some(key) = item.get("key").and_then(|v| v.as_str()).filter(|k| changed.contains(k)) {
                 let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
-                let _ = crate::local_server::sync_log::append(
-                    &state.db,
+                crate::local_server::sync_log::append_in_tx(
+                    &mut tx,
                     device_id,
                     motodesk_core::entity::EntityType::AppSetting,
                     eid,
@@ -1108,8 +1114,12 @@ pub(crate) async fn settings_put(
                     item.clone(),
                     None,
                 )
-                .await;
+                .await?;
             }
+        }
+        tx.commit().await?;
+        for (k, v) in obj {
+            journal_fiscal_setting(&state, k, before.get(k.as_str()), v).await;
         }
     }
     state.notify_sync();
@@ -1144,15 +1154,13 @@ pub(crate) async fn settings_put_key(
     let value = body.get("value").cloned().unwrap_or(Value::Null);
     let now = Utc::now().to_rfc3339();
     let before = fiscal_settings_before(&state, std::iter::once(key.as_str())).await;
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let changed = upsert_setting_tx(&mut tx, &key, &value, &now).await?;
-    tx.commit().await?;
-    journal_fiscal_setting(&state, &key, before.get(key.as_str()), &value).await;
     if changed {
-        let device_id = state.device_id().await?;
         let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
-        let _ = crate::local_server::sync_log::append(
-            &state.db,
+        crate::local_server::sync_log::append_in_tx(
+            &mut tx,
             device_id,
             motodesk_core::entity::EntityType::AppSetting,
             eid,
@@ -1160,7 +1168,11 @@ pub(crate) async fn settings_put_key(
             json!({ "key": key, "value": value }),
             None,
         )
-        .await;
+        .await?;
+    }
+    tx.commit().await?;
+    journal_fiscal_setting(&state, &key, before.get(key.as_str()), &value).await;
+    if changed {
         state.notify_sync();
     }
     Ok(Json(json!({
@@ -1178,29 +1190,30 @@ pub(crate) async fn settings_delete(
         return Err(LocalError::Forbidden);
     }
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let reset = sqlx::query("UPDATE app_settings SET deleted_at = $2 WHERE key = $1 AND deleted_at IS NULL")
         .bind(&key)
         .bind(&now)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     // Nothing was reset here: there is nothing to tell the others.
     if reset == 0 {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Ok(device_id) = state.device_id().await {
-        let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
-        let _ = crate::local_server::sync_log::append(
-            &state.db,
-            device_id,
-            motodesk_core::entity::EntityType::AppSetting,
-            eid,
-            motodesk_core::sync::OpKind::Delete,
-            json!({ "key": key }),
-            None,
-        )
-        .await;
-    }
+    let eid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes());
+    crate::local_server::sync_log::append_in_tx(
+        &mut tx,
+        device_id,
+        motodesk_core::entity::EntityType::AppSetting,
+        eid,
+        motodesk_core::sync::OpKind::Delete,
+        json!({ "key": key }),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }

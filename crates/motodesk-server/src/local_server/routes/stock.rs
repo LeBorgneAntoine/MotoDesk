@@ -110,6 +110,8 @@ async fn create_supplier(
     }
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO suppliers (id, name, contact, phone, email, address, notes, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)"#,
@@ -122,16 +124,15 @@ async fn create_supplier(
     .bind(&body.address)
     .bind(&body.notes)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     let payload = json!({
         "id": id, "name": name, "contact": body.contact, "phone": body.phone,
         "email": body.email, "address": body.address, "notes": body.notes,
         "created_at": now, "updated_at": now
     });
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Supplier,
         id,
@@ -140,6 +141,7 @@ async fn create_supplier(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
 }
@@ -150,6 +152,8 @@ async fn update_supplier(
     Json(body): Json<SupplierInput>,
 ) -> LocalResult<Json<Value>> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let r = sqlx::query(
         r#"UPDATE suppliers SET name=$2, contact=$3, phone=$4, email=$5, address=$6, notes=$7,
            updated_at=$8, row_version = row_version + 1
@@ -163,11 +167,18 @@ async fn update_supplier(
     .bind(&body.address)
     .bind(&body.notes)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
+    let payload = json!({
+        "id": id, "name": body.name.trim(), "contact": body.contact, "phone": body.phone,
+        "email": body.email, "address": body.address, "notes": body.notes, "updated_at": now
+    });
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::Supplier, id, OpKind::Update, payload, None).await?;
+    tx.commit().await?;
+    state.notify_sync();
     show_supplier(State(state), Path(id)).await
 }
 
@@ -176,19 +187,20 @@ async fn remove_supplier(
     Path(id): Path<Uuid>,
 ) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let r = sqlx::query(
         "UPDATE suppliers SET deleted_at=$2, updated_at=$2 WHERE id=$1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::Supplier,
         id,
@@ -197,6 +209,7 @@ async fn remove_supplier(
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -256,6 +269,7 @@ async fn create_movement(
     };
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"INSERT INTO stock_movements (
@@ -283,7 +297,6 @@ async fn create_movement(
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
     let payload = json!({
         "id": id, "product_id": body.product_id, "supplier_id": body.supplier_id,
@@ -291,19 +304,8 @@ async fn create_movement(
         "unit_cost_ht_cents": body.unit_cost_ht_cents, "reason": body.reason,
         "created_at": now, "updated_at": now
     });
-    if let Ok(pid) = Uuid::parse_str(&id.to_string()) {
-        let device_id = state.device_id().await?;
-        let _ = sync_log::append(
-            &state.db,
-            device_id,
-            EntityType::StockMovement,
-            pid,
-            OpKind::Insert,
-            payload.clone(),
-            None,
-        )
-        .await?;
-    }
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::StockMovement, id, OpKind::Insert, payload.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
 }
@@ -341,4 +343,40 @@ pub async fn record_sale_lines(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_server::test_support::{break_announcements, records, shop};
+    use crate::local_server::{mesh, sync_log};
+
+    fn supplier(name: &str, phone: &str) -> Json<SupplierInput> {
+        Json(SupplierInput { name: name.into(), contact: None, phone: Some(phone.into()), email: None, address: None, notes: None })
+    }
+
+    /// An edited supplier was saved and never announced: the other PCs kept the old one. No
+    /// screen edits one yet, so no call of the client's reaches this.
+    #[tokio::test]
+    async fn an_edited_supplier_reaches_the_other_pcs_or_is_not_saved() {
+        let (here, there) = (shop().await, shop().await);
+        let (_, Json(made)) = create_supplier(State(here.clone()), supplier("Brembo", "01")).await.unwrap();
+        let id = Uuid::parse_str(made["id"].as_str().unwrap()).unwrap();
+        let _ = update_supplier(State(here.clone()), Path(id), supplier("Brembo France", "02")).await.unwrap();
+
+        let ops = sync_log::unsynced_ops(&here.db, 100).await.unwrap();
+        assert_eq!(ops.len(), 2, "the creation and the edit");
+        mesh::apply_batch(&there, ops).await.unwrap();
+        let (name, phone): (String, String) = sqlx::query_as("SELECT name, phone FROM suppliers WHERE id = $1")
+            .bind(id.to_string())
+            .fetch_one(&there.db)
+            .await
+            .unwrap();
+        assert_eq!((name.as_str(), phone.as_str()), ("Brembo France", "02"));
+
+        break_announcements(&here).await;
+        let before = records(&here).await;
+        assert!(update_supplier(State(here.clone()), Path(id), supplier("Autre", "03")).await.is_err());
+        assert_eq!(records(&here).await, before, "nothing is saved that cannot be announced");
+    }
 }

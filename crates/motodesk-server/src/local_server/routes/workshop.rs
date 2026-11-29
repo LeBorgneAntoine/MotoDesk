@@ -82,21 +82,20 @@ async fn from_quote(
     }))
     .map_err(|e| LocalError::BadRequest(e.to_string()))?;
 
-    let (status, Json(order)) = create(State(state.clone()), Json(body)).await?;
-    let order_id = order.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    sqlx::query("UPDATE workshop_orders SET source_quote_id = $2 WHERE id = $1")
-        .bind(&order_id)
-        .bind(quote_id.to_string())
-        .execute(&state.db)
-        .await?;
-    // The link was written after the order was announced to the other devices:
-    // announce it again so they know which quote this work was agreed on.
-    let order_uuid = Uuid::parse_str(&order_id).map_err(|e| LocalError::Internal(e.into()))?;
-    let order = show_payload(&state, order_uuid).await?;
+    // The order, the quote it was agreed on and their announcement are one.
     let device_id = state.device_id().await?;
-    let _ = sync_log::append(&state.db, device_id, EntityType::WorkshopOrder, order_uuid, OpKind::Update, order.clone(), None).await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let order_id = create_in_tx(&mut tx, &body).await?;
+    sqlx::query("UPDATE workshop_orders SET source_quote_id = $2 WHERE id = $1")
+        .bind(order_id.to_string())
+        .bind(quote_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let order = show_on(&mut tx, order_id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::WorkshopOrder, order_id, OpKind::Insert, order.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
-    Ok((status, Json(order)))
+    Ok((StatusCode::CREATED, Json(order)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -337,7 +336,7 @@ fn line_json(r: LineRow) -> Value {
     })
 }
 
-async fn load_lines(state: &SharedState, order_id: &str) -> LocalResult<Vec<Value>> {
+async fn load_lines(conn: &mut sqlx::SqliteConnection, order_id: &str) -> LocalResult<Vec<Value>> {
     let rows = sqlx::query_as::<_, LineRow>(
         r#"
         SELECT id, workshop_order_id, product_id, label, quantity_milli,
@@ -348,20 +347,20 @@ async fn load_lines(state: &SharedState, order_id: &str) -> LocalResult<Vec<Valu
         "#,
     )
     .bind(order_id)
-    .fetch_all(&state.db)
+    .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(line_json).collect())
 }
 
 async fn replace_lines(
-    state: &SharedState,
+    conn: &mut sqlx::SqliteConnection,
     order_id: &str,
     lines: &[LineBody],
     now: &str,
 ) -> LocalResult<()> {
     sqlx::query("DELETE FROM workshop_order_lines WHERE workshop_order_id = $1")
         .bind(order_id)
-        .execute(&state.db)
+        .execute(&mut *conn)
         .await?;
     for (i, line) in lines.iter().enumerate() {
         let id = line
@@ -389,13 +388,18 @@ async fn replace_lines(
         .bind(i as i64)
         .bind(now)
         .bind(line.unit_price_ttc_cents)
-        .execute(&state.db)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
 }
 
 async fn show(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalResult<Json<Value>> {
+    Ok(Json(show_payload(&state, id).await?))
+}
+
+/// An order with its lines, as the connection sees it: inside a transaction, what it has written.
+async fn show_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row = sqlx::query_as::<_, OrderRow>(
         r#"
         SELECT w.id, w.sale_id, w.client_id, w.vehicle_id, w.received_at, w.promised_at,
@@ -410,28 +414,40 @@ async fn show(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalRe
         "#,
     )
     .bind(id.to_string())
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or(LocalError::NotFound)?;
     let mut payload = row_json(row);
-    let lines = load_lines(&state, &id.to_string()).await?;
+    let lines = load_lines(&mut *conn, &id.to_string()).await?;
     let source_quote: Option<(Option<String>,)> =
         sqlx::query_as("SELECT source_quote_id FROM workshop_orders WHERE id = $1")
             .bind(id.to_string())
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *conn)
             .await?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("lines".into(), json!(lines));
         // Which quote the work was agreed on: it travels with the order.
         obj.insert("source_quote_id".into(), json!(source_quote.and_then(|(q,)| q)));
     }
-    Ok(Json(payload))
+    Ok(payload)
 }
 
 async fn create(
     State(state): State<SharedState>,
     Json(body): Json<OrderInput>,
 ) -> LocalResult<(StatusCode, Json<Value>)> {
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let id = create_in_tx(&mut tx, &body).await?;
+    let payload = show_on(&mut tx, id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::WorkshopOrder, id, OpKind::Insert, payload.clone(), None).await?;
+    tx.commit().await?;
+    state.notify_sync();
+    Ok((StatusCode::CREATED, Json(payload)))
+}
+
+/// Write a new order and its lines in `tx`. Announcing it is the caller's, once it is complete.
+async fn create_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, body: &OrderInput) -> LocalResult<Uuid> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     // "Facturé" is a fact about an invoice, never something to start from.
@@ -468,27 +484,13 @@ async fn create(
     .bind(&status)
     .bind(body.assigned_to.clone().flatten())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut **tx)
     .await?;
 
     if let Some(lines) = body.lines.as_deref() {
-        replace_lines(&state, &id.to_string(), lines, &now).await?;
+        replace_lines(tx, &id.to_string(), lines, &now).await?;
     }
-
-    let payload = show_payload(&state, id).await?;
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
-        device_id,
-        EntityType::WorkshopOrder,
-        id,
-        OpKind::Insert,
-        payload.clone(),
-        None,
-    )
-    .await?;
-    state.notify_sync();
-    Ok((StatusCode::CREATED, Json(payload)))
+    Ok(id)
 }
 
 async fn update(
@@ -532,6 +534,8 @@ async fn update(
     let notes = resolve(&body.notes, text(&existing, "notes"));
     let assigned_to = resolve(&body.assigned_to, text(&existing, "assigned_to"));
 
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
         UPDATE workshop_orders SET
@@ -554,44 +558,36 @@ async fn update(
     .bind(&status)
     .bind(&assigned_to)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     if let Some(lines) = body.lines.as_deref() {
-        replace_lines(&state, &id.to_string(), lines, &now).await?;
+        replace_lines(&mut tx, &id.to_string(), lines, &now).await?;
     }
 
-    let payload = show_payload(&state, id).await?;
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
-        device_id,
-        EntityType::WorkshopOrder,
-        id,
-        OpKind::Update,
-        payload.clone(),
-        None,
-    )
-    .await?;
+    let payload = show_on(&mut tx, id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::WorkshopOrder, id, OpKind::Update, payload.clone(), None).await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(Json(payload))
 }
 
 async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> LocalResult<StatusCode> {
     let now = Utc::now().to_rfc3339();
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let r = sqlx::query(
         "UPDATE workshop_orders SET deleted_at = $2, updated_at = $2 WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     if r.rows_affected() == 0 {
         return Err(LocalError::NotFound);
     }
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
+    let _ = sync_log::append_in_tx(
+        &mut tx,
         device_id,
         EntityType::WorkshopOrder,
         id,
@@ -600,6 +596,7 @@ async fn remove(State(state): State<SharedState>, Path(id): Path<Uuid>) -> Local
         None,
     )
     .await?;
+    tx.commit().await?;
     state.notify_sync();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -682,13 +679,12 @@ async fn invoice(
         }
     }
 
-    let (status, Json(sale)) =
-        sales::create(State(state.clone()), Json(invoice_input(&order, sale_lines))).await?;
-
-    let sale_id = sale
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| LocalError::Internal(anyhow::anyhow!("facture créée sans id")))?;
+    // The draft invoice and the order's link to it are one: without the link, here or on
+    // another PC, the same work was billed again. The link is data like any other.
+    let input = invoice_input(&order, sale_lines);
+    let device_id = state.device_id().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (sale_id, sale) = sales::create_in_tx(&state, &mut tx, device_id, &input, None).await?;
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         r#"
@@ -698,33 +694,20 @@ async fn invoice(
         "#,
     )
     .bind(id.to_string())
-    .bind(sale_id)
+    .bind(sale_id.to_string())
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
-
-    // The link to the invoice is data like any other: without a change-log entry
-    // another PC did not know the order had an invoice and billed it again.
-    let payload = show_payload(&state, id).await?;
-    let device_id = state.device_id().await?;
-    let _ = sync_log::append(
-        &state.db,
-        device_id,
-        EntityType::WorkshopOrder,
-        id,
-        OpKind::Update,
-        payload,
-        None,
-    )
-    .await?;
+    let payload = show_on(&mut tx, id).await?;
+    sync_log::append_in_tx(&mut tx, device_id, EntityType::WorkshopOrder, id, OpKind::Update, payload, None).await?;
+    tx.commit().await?;
     state.notify_sync();
 
-    Ok((status, Json(sale)))
+    Ok((StatusCode::CREATED, Json(sale)))
 }
 
 pub(crate) async fn show_payload(state: &SharedState, id: Uuid) -> LocalResult<Value> {
-    let Json(v) = show(State(state.clone()), Path(id)).await?;
-    Ok(v)
+    show_on(&mut *state.db.acquire().await?, id).await
 }
 
 #[cfg(test)]
@@ -772,9 +755,10 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        replace_lines(&state, &order_id, &lines, &now).await.unwrap();
+        let mut conn = state.db.acquire().await.unwrap();
+        replace_lines(&mut conn, &order_id, &lines, &now).await.unwrap();
 
-        let stored = load_lines(&state, &order_id).await.unwrap();
+        let stored = load_lines(&mut conn, &order_id).await.unwrap();
         assert_eq!(stored[0]["unit_price_ttc_cents"], 999);
         assert!(stored[1]["unit_price_ttc_cents"].is_null());
 
@@ -1164,7 +1148,7 @@ mod tests {
         assert_eq!(draft["source_quote_id"], quote_id.to_string());
         let announced: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM change_log WHERE entity_type = 'sale' AND entity_id = $1
-               AND op = 'update' AND payload LIKE '%' || $2 || '%'",
+               AND payload LIKE '%' || $2 || '%'",
         )
         .bind(draft["id"].as_str().unwrap())
         .bind(quote_id.to_string())
@@ -1216,7 +1200,7 @@ mod tests {
         // The other devices are told which quote the order came from.
         let announced: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM change_log WHERE entity_type = 'workshop_order' AND entity_id = $1
-               AND op = 'update' AND payload LIKE '%' || $2 || '%'",
+               AND payload LIKE '%' || $2 || '%'",
         )
         .bind(order["id"].as_str().unwrap())
         .bind(quote_id.to_string())
