@@ -1,7 +1,7 @@
 //! Whether this PC is a till, and what is plugged into it. Administrators only. Nothing here goes
 //! to the shop's settings: it stays on this PC.
 
-use motodesk_client::pos::{self, PosConfig, PosDocument, TpeMode};
+use motodesk_client::pos::{self, PosConfig, PosDocument};
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
@@ -12,7 +12,6 @@ pub struct TillSettings {
     printer: TextModel,
     favourites: TextModel,
     document: SelectModel,
-    terminal: SelectModel,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -24,12 +23,6 @@ impl TillSettings {
         let document = SelectModel::new(
             PosDocument::ALL.into_iter().map(|kind| SelectOption::new(kind.id(), kind.label())).collect(),
             Some(config.default_document.id()),
-            window,
-            cx,
-        );
-        let terminal = SelectModel::new(
-            TpeMode::ALL.into_iter().map(|mode| SelectOption::new(mode.id(), mode.label())).collect(),
-            Some(config.tpe_mode.id()),
             window,
             cx,
         );
@@ -55,13 +48,8 @@ impl TillSettings {
                     this.change(window, cx, |config| config.default_document = PosDocument::from_id(&chosen));
                 }
             }),
-            terminal.on_change(window, cx, |this: &mut Self, chosen, window, cx| {
-                if let Some(chosen) = chosen {
-                    this.change(window, cx, |config| config.tpe_mode = TpeMode::from_id(&chosen));
-                }
-            }),
         ];
-        Self { printer, favourites, document, terminal, _subscriptions: subscriptions }
+        Self { printer, favourites, document, _subscriptions: subscriptions }
     }
 
     /// Change the role of this PC and keep it at once. Nothing is written when nothing changed.
@@ -96,7 +84,6 @@ impl Render for TillSettings {
                     .on_change(move |on, window, cx| role.update(cx, |this, cx| this.change(window, cx, |config| config.enabled = on))),
             )
             .child(FormField::new("Document par défaut").child(Select::new(&self.document)))
-            .child(FormField::new("Terminal de paiement").child(Select::new(&self.terminal)))
             .child(
                 FormField::new("Imprimante ticket")
                     .hint("Port COM (COM3) ou chemin RAW Windows. Vide : le ticket est montré à l'écran, rien n'est imprimé.")

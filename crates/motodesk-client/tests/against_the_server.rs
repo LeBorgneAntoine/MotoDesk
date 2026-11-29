@@ -9,7 +9,7 @@ use motodesk_client::import::schema::{self as import_schema, Mode};
 use motodesk_client::import::{self, transforms, ImportRequest, ImportResult};
 use motodesk_client::local_account::SetupPayload;
 use motodesk_client::network_accounts::{self, NetworkAccountPatch, NewNetworkAccount};
-use motodesk_client::pos::{self, Checkout, PosDocument, PosPayment, TpeMode};
+use motodesk_client::pos::{self, Checkout, PosDocument, PosPayment};
 use motodesk_client::products::{
     self, CategoryInput, ListQuery as ListProducts, ProductInput, Unit, VariantAttr, VariantInput,
 };
@@ -1140,9 +1140,9 @@ async fn the_till_opens_sells_puts_aside_and_closes() {
     let ticket = pos::print_ticket(&api, &sold.sale.id, None).await.unwrap();
     assert!(ticket.text.contains("Huile 5W40 1L") && ticket.text.contains("19,98"), "{}", ticket.text);
 
-    // A card goes through the terminal first, then pays with its authorisation.
-    let charge = pos::charge_card(&api, 999, TpeMode::Simulator).await.unwrap();
-    let auth = charge.accepted().expect("the simulator accepts").to_string();
+    // A card is confirmed first, then pays with what the confirmation gave.
+    let charge = pos::charge_card(&api, 999).await.unwrap();
+    let auth = charge.accepted().expect("the cashier confirmed it").to_string();
     let by_card = pos::checkout(
         &api,
         &Checkout {

@@ -19,14 +19,9 @@ Les factures du module *Ventes* empruntent le même `seal_in_tx`. La caisse n'in
 
 ## TPE
 
-`local_server/pos/terminal.rs` expose `charge(mode, amount, force)` :
+Le terminal de paiement est autonome : la caisse ne le pilote pas. Le caissier présente le montant au terminal puis valide ; `POST /api/pos/terminal/charge` refuse un montant nul ou une journée clôturée, et le paiement est enregistré avec la mention `MANUAL`.
 
-| Mode | Comportement |
-|---|---|
-| `simulator` | `force=accept\|refuse\|timeout` |
-| `manual` | le caissier confirme après un TPE autonome |
-
-La carte est débitée **avant** checkout. Un refus ne crée pas de ticket. Un pilote Caisse-AP se branche derrière le même contrat, après achat de la spécification.
+La validation a lieu **avant** checkout : un paiement refusé par le terminal n'est pas validé et ne crée pas de ticket. Un pilote Caisse-AP se branchera sur cette route, après achat de la spécification.
 
 ## ESC/POS
 

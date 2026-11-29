@@ -19,50 +19,6 @@ use crate::settings::encode;
 
 // ---- this PC as a till -------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TpeMode {
-    /// No terminal: every card payment is accepted. For trying the till out.
-    #[default]
-    Simulator,
-    /// A terminal that is not wired to the PC: the cashier confirms what it said.
-    Manual,
-}
-
-impl TpeMode {
-    pub const ALL: [TpeMode; 2] = [TpeMode::Simulator, TpeMode::Manual];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            TpeMode::Simulator => "simulator",
-            TpeMode::Manual => "manual",
-        }
-    }
-
-    pub fn from_id(id: &str) -> TpeMode {
-        if id == "manual" {
-            TpeMode::Manual
-        } else {
-            TpeMode::Simulator
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TpeMode::Simulator => "Simulateur (tests)",
-            TpeMode::Manual => "TPE autonome — confirmation manuelle",
-        }
-    }
-
-    /// As the card dialog names it.
-    pub fn short(self) -> &'static str {
-        match self {
-            TpeMode::Simulator => "simulateur",
-            TpeMode::Manual => "saisie manuelle",
-        }
-    }
-}
-
 /// What the till issues for a sale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -109,7 +65,6 @@ pub struct PosConfig {
     /// A COM port (`COM3`) or a raw Windows printer path. Empty: nothing is printed.
     pub printer_target: String,
     pub drawer_kick_on_cash: bool,
-    pub tpe_mode: TpeMode,
     /// Shown in the quick strip while nothing has been sold yet.
     pub favorite_product_ids: Vec<String>,
     pub default_document: PosDocument,
@@ -121,7 +76,6 @@ impl Default for PosConfig {
             enabled: false,
             printer_target: String::new(),
             drawer_kick_on_cash: true,
-            tpe_mode: TpeMode::Simulator,
             favorite_product_ids: Vec::new(),
             default_document: PosDocument::Receipt,
         }
@@ -278,7 +232,7 @@ pub async fn print_ticket(client: &Client, sale_id: &str, target: Option<&str>) 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct Charge {
-    /// `accepted`, `refused` or `timeout`.
+    /// `accepted`. A refusal to record the payment comes back as an error.
     pub status: String,
     pub auth_ref: Option<String>,
     pub reason: Option<String>,
@@ -291,9 +245,9 @@ impl Charge {
     }
 }
 
-/// Ask the terminal for an amount. The cashier confirming it is what `accept` says.
-pub async fn charge_card(client: &Client, amount_cents: i64, mode: TpeMode) -> ApiResult<Charge> {
-    let body = serde_json::json!({ "amount_cents": amount_cents, "mode": mode, "force": "accept" });
+/// The cashier says the terminal accepted this amount. Refused on a day already closed.
+pub async fn charge_card(client: &Client, amount_cents: i64) -> ApiResult<Charge> {
+    let body = serde_json::json!({ "amount_cents": amount_cents });
     client.post("/api/pos/terminal/charge", &body).await
 }
 
@@ -371,7 +325,6 @@ mod tests {
         let config = PosConfig {
             enabled: true,
             printer_target: " COM3 ".into(),
-            tpe_mode: TpeMode::Manual,
             favorite_product_ids: vec!["a".into(), "b".into()],
             default_document: PosDocument::Invoice,
             ..Default::default()
@@ -387,16 +340,17 @@ mod tests {
     fn the_file_keeps_the_format_it_has_always_had() {
         let dir = std::env::temp_dir().join(format!("motodesk-pos-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&dir).unwrap();
-        // The file as the first version wrote it; a field this version does not know is left alone.
+        // The file as an earlier version wrote it, with the choice of card terminal it had then:
+        // what this version does not know is left alone, and the PC stays a till.
         let written = json!({ "pos.config.v1": {
-            "enabled": true, "printerTarget": "COM4", "drawerKickOnCash": false, "tpeMode": "manual",
+            "enabled": true, "printerTarget": "COM4", "drawerKickOnCash": false, "tpeMode": "simulator",
             "favoriteProductIds": ["p1"], "defaultDocument": "invoice", "somethingNew": 1
         }, "other.key": "kept" });
         std::fs::write(dir.join("pos.store.json"), serde_json::to_vec(&written).unwrap()).unwrap();
         let store = PosConfigStore::in_dir(&dir);
         let config = store.load();
         assert!(config.enabled && !config.drawer_kick_on_cash);
-        assert_eq!((config.tpe_mode, config.default_document), (TpeMode::Manual, PosDocument::Invoice));
+        assert_eq!(config.default_document, PosDocument::Invoice);
         assert_eq!(config.favorite_product_ids, ["p1"]);
 
         // Saving keeps what else the file holds.
@@ -420,13 +374,12 @@ mod tests {
         let card = PosPayment { amount_cents: 1290, method: "card", auth_ref: Some("A1".into()), ..Default::default() };
         assert_eq!(serde_json::to_value(&card).unwrap()["auth_ref"], "A1");
         assert_eq!(serde_json::to_value(PosDocument::Invoice).unwrap(), "invoice");
-        assert_eq!(serde_json::to_value(TpeMode::Manual).unwrap(), "manual");
     }
 
     #[test]
     fn a_card_counts_only_when_it_went_through_and_a_count_has_a_verdict() {
-        let accepted = Charge { status: "accepted".into(), auth_ref: Some("SIM-1".into()), reason: None };
-        assert_eq!(accepted.accepted(), Some("SIM-1"));
+        let accepted = Charge { status: "accepted".into(), auth_ref: Some("MANUAL".into()), reason: None };
+        assert_eq!(accepted.accepted(), Some("MANUAL"));
         let refused = Charge { status: "refused".into(), auth_ref: Some("x".into()), reason: Some("Refusée".into()) };
         assert_eq!(refused.accepted(), None);
         let closed = |variance_cents| SessionClosed { variance_cents, ..Default::default() };
