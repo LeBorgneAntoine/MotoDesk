@@ -163,7 +163,7 @@ impl AuthStore {
         })
         .detach();
 
-        cx.api(flows::restore, |this, restored, cx| {
+        cx.api(|client| async move { motodesk_client::auth::restore(&client).await }, |this, restored, cx| {
             match restored {
                 Some(user) => this.signed_in(user, cx),
                 None => this.signed_out(cx),
@@ -244,7 +244,7 @@ pub mod flows {
     use motodesk_client::local_account::{self, PromotePayload, SetupPayload};
     use motodesk_client::recovery::{self, RecoverPayload};
     use motodesk_client::sync::BootstrapResult;
-    use motodesk_client::{ApiResult, Client, PublicUser, TokenBundle};
+    use motodesk_client::{ApiResult, Client, TokenBundle};
 
 
     /// A session a screen just obtained.
@@ -257,57 +257,6 @@ pub mod flows {
     impl SignedIn {
         fn plain(bundle: TokenBundle) -> Self {
             Self { bundle, recovery_key: None, bootstrap: None }
-        }
-    }
-
-    /// Find the session of the previous run, if it is still good.
-    pub async fn restore(client: Client) -> Option<PublicUser> {
-        let cached = client.hydrate()?;
-        if cached.user.is_local() {
-            // A local session is the service's own record: there is no cloud to ask.
-            return match auth::local_me(&client).await {
-                Ok(me) if me.is_local() => Some(me),
-                _ => {
-                    client.set_tokens(None);
-                    None
-                }
-            };
-        }
-        if cached.access_token.is_empty() {
-            return None;
-        }
-        validate(&client, cached).await
-    }
-
-    /// Confirm a stored cloud session. An expired access token is renewed, not signed out, as
-    /// long as the refresh token is still accepted; being offline keeps the session as it is.
-    async fn validate(client: &Client, cached: TokenBundle) -> Option<PublicUser> {
-        match client.cloud().me(&cached.access_token).await {
-            Ok(fresh) => {
-                let mut bundle = TokenBundle { user: fresh.clone(), ..cached.clone() };
-                // Promoted to admin since the token was issued: a new token carries the role.
-                if cached.user.role != fresh.role
-                    && fresh.role == "admin"
-                    && !cached.refresh_token.is_empty()
-                    && let Ok(renewed) = client.cloud().refresh(&cached.refresh_token).await
-                {
-                    bundle = renewed;
-                }
-                client.set_tokens(Some(bundle.clone()));
-                auth::sync_session_to_local(client, &bundle).await;
-                Some(bundle.user)
-            }
-            Err(e) if e.is_unauthorized() => match client.refresh_session().await {
-                Some(bundle) => {
-                    auth::sync_session_to_local(client, &bundle).await;
-                    Some(bundle.user)
-                }
-                None if client.tokens().is_none() => None,
-                // The cloud could not be reached to renew: stay signed in.
-                None => Some(cached.user),
-            },
-            // Offline: the cached session stands.
-            Err(_) => Some(cached.user),
         }
     }
 

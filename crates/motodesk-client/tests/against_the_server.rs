@@ -1347,3 +1347,56 @@ async fn vehicle_categories_are_edited_and_one_in_use_stays() {
     vehicle_categories::delete(&api, &quad.key).await.unwrap();
     assert_eq!(vehicle_categories::list(&api).await.unwrap().len(), 3);
 }
+
+/// What `auth.store.json` holds after an online sign-in, or what someone types into it.
+fn online_session(id: &str, role: &str) -> motodesk_client::TokenBundle {
+    serde_json::from_value(serde_json::json!({
+        "access_token": "token", "access_expires_in": 900, "refresh_token": "refresh", "refresh_expires_in": 60,
+        "user": { "id": id, "email": "lea@example.com", "full_name": "Léa", "role": role, "created_at": "" }
+    }))
+    .unwrap()
+}
+
+/// The cloud of these tests cannot be reached: what stands is what the service itself holds.
+#[tokio::test]
+async fn offline_the_session_file_opens_only_what_the_service_holds() {
+    let api = client().await;
+
+    // A file written by hand, on a PC where nobody signed in.
+    api.set_tokens(Some(online_session("someone", "admin")));
+    assert_eq!(auth::restore(&api).await, None);
+    assert!(api.tokens().is_none(), "and it is forgotten");
+
+    // A real online session, then the file edited to give oneself more.
+    auth::sync_session_to_local(&api, &online_session("lea", "employee")).await;
+    api.set_tokens(Some(online_session("lea", "admin")));
+    let me = auth::restore(&api).await.expect("still signed in without a network");
+    assert_eq!((me.id.as_str(), me.role.as_str()), ("lea", "employee"), "the role the service has");
+
+    // Another account's name in the file.
+    api.set_tokens(Some(online_session("someone", "admin")));
+    assert_eq!(auth::restore(&api).await, None);
+}
+
+/// A shop with local accounts only has no cloud at all: a file claiming an online account used
+/// to open it, with no password.
+#[tokio::test]
+async fn a_file_claiming_an_online_account_does_not_open_a_local_network() {
+    let api = client().await;
+    let setup = SetupPayload {
+        username: "patron".into(),
+        password: "un mot de passe".into(),
+        confirm: "un mot de passe".into(),
+        force: true,
+    };
+    let reply = local_account::setup(&api, &setup).await.unwrap();
+
+    api.set_tokens(Some(reply.bundle.clone()));
+    assert_eq!(auth::restore(&api).await.map(|me| me.id), Some(reply.bundle.user.id.clone()));
+
+    // Even under the very id of the administrator who is signed in.
+    for id in ["someone", reply.bundle.user.id.as_str()] {
+        api.set_tokens(Some(online_session(id, "admin")));
+        assert_eq!(auth::restore(&api).await, None, "{id}");
+    }
+}
