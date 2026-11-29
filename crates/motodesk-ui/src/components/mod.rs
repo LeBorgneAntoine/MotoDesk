@@ -37,7 +37,7 @@ pub use data::{
     Card, CardPadding, CardVariant, InfoItem, InfoList, KpiTile, ListRow, Pagination, SectionCard, TileButton, Trend,
 };
 pub use document::{PageShape, PageView};
-pub use icon::{Icon, IconName, IconSize};
+pub use icon::{Icon, IconName, IconSize, VEHICLE_ICON};
 pub use layout::{FilterRail, PageToolbar, Sidebar, SidebarItem, SplitPane, StatusBar, StatusBarButton, TitleBar};
 pub use logo::Logo;
 pub use menu::{MenuEntry, MenuGroup, MenuStrip, pressed_shortcut, typing_in_a_field, with_context_menu};
