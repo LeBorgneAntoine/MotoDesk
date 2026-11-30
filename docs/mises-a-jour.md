@@ -5,7 +5,7 @@ Motodesk prévient quand une nouvelle version existe, montre ce qu'elle apporte,
 ## Ce que voit l'utilisateur
 
 - Un bandeau « Nouvelle version disponible » apparaît pour les administrateurs, avec « Voir les nouveautés » (les notes de la version, c'est-à-dire sa section du `CHANGELOG.md`) et « Plus tard » (le bandeau revient le lendemain, ou tout de suite pour une version plus récente).
-- **Réglages › Sauvegardes › Mises à jour** : la version installée, « Rechercher une mise à jour », et un interrupteur pour la recherche automatique (au démarrage, puis toutes les 6 heures).
+- **Paramètres › Sauvegardes › Mises à jour** : la version installée, « Rechercher une mise à jour », et un interrupteur pour la recherche automatique (au démarrage, puis toutes les 6 heures).
 - Installer : l'application télécharge l'installateur, vérifie sa signature, se ferme, s'installe et se rouvre. Les données restent en place ; une copie de la base est faite avant sa mise à jour (dossier `pre-migration/`, les trois dernières sont gardées).
 - Une recherche qui échoue (pas d'Internet) est silencieuse en automatique, et expliquée en manuel.
 

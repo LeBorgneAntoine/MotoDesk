@@ -861,7 +861,7 @@ impl Render for Gallery {
                             ],
                             self.section.clone(),
                         )
-                        .footer(vec![SidebarItem::new("settings", "Réglages", IconName::Settings)])
+                        .footer(vec![SidebarItem::new("settings", "Paramètres", IconName::Settings)])
                         .on_select(move |id, _, cx| {
                             let id = id.clone();
                             nav.update(cx, |this, cx| {

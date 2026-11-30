@@ -248,7 +248,7 @@ pub async fn append(
         .await?;
     if behind.is_some_and(|(gap,)| gap > 0) {
         return Err(LocalError::BadRequest(
-            "cette base est plus ancienne que ce que le cloud connaît de ce poste : récupérez d'abord les modifications manquantes (bandeau en haut de l'écran, ou Réglages › Synchronisation) avant d'émettre un document".into(),
+            "cette base est plus ancienne que ce que le cloud connaît de ce poste : récupérez d'abord les modifications manquantes (bandeau en haut de l'écran, ou Paramètres › Synchronisation) avant d'émettre un document".into(),
         ));
     }
 

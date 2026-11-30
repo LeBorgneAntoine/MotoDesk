@@ -13,6 +13,7 @@ use motodesk_client::import::csv::{self, ParsedCsv};
 use motodesk_client::import::schema::{ENTITIES, Entity, FieldType, Mode};
 use motodesk_client::import::transforms::{self, CaseMode, Mapping, RowResult, Source};
 use motodesk_client::import::{self, BATCH_SIZE, ImportRequest, ImportResult};
+use motodesk_client::vehicle_categories::VehicleCategory;
 use motodesk_ui::gpui::prelude::FluentBuilder as _;
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
@@ -20,6 +21,7 @@ use serde_json::{Map, Value};
 
 use crate::backend::{ApiExt as _, PickExt as _, SaveExt as _};
 use crate::format::{self, humanize_error};
+use crate::vehicle_categories;
 
 /// The two choices of a field's source that are not a column of the file.
 const IGNORE: &str = "\u{0}ignore";
@@ -75,8 +77,8 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn new(parsed: &ParsedCsv, mappings: &[Mapping], match_key: Option<&str>) -> Self {
-        let results = transforms::transform(parsed, mappings);
+    fn new(parsed: &ParsedCsv, mappings: &[Mapping], categories: &[VehicleCategory], match_key: Option<&str>) -> Self {
+        let results = transforms::transform(parsed, mappings, categories);
         let duplicates = match_key.map(|key| transforms::find_duplicate_rows(&results, key)).unwrap_or_default();
         let errors = results.iter().filter(|row| row.has_error()).count();
         let shown_fields =
@@ -191,6 +193,8 @@ impl ImportWizard {
             _subscriptions: subscriptions,
         };
         wizard.rebuild_mappings(window, cx);
+        // The preview checks a vehicle's type against the list, which another PC may have changed.
+        vehicle_categories::refresh(cx);
         wizard
     }
 
@@ -448,10 +452,11 @@ impl ImportWizard {
         let Some(parsed) = self.parsed.clone() else { return };
         let mappings = self.mappings.clone();
         let match_key = (!self.ignore_duplicates && !self.match_key.is_empty()).then_some(self.match_key);
+        let categories = vehicle_categories::all(cx);
         let generation = self.generation;
         self.preparing = true;
         cx.spawn_in(window, async move |this, cx| {
-            let prepared = cx.background_executor().spawn(async move { Prepared::new(&parsed, &mappings, match_key) }).await;
+            let prepared = cx.background_executor().spawn(async move { Prepared::new(&parsed, &mappings, &categories, match_key) }).await;
             let _ = this.update(cx, |this, cx| {
                 // The mapping changed meanwhile: this answer is for another question.
                 if this.generation == generation {
@@ -1071,13 +1076,13 @@ mod tests {
         let parsed = read_csv("Nom;Email;Ville\nMartin;lea@example.fr;Rennes\n;sans@example.fr;\nDubois;LEA@example.fr;\n".as_bytes()).unwrap();
         let clients = entity("clients").unwrap();
         let mappings = suggest_mappings(clients, &parsed.headers);
-        let prepared = Prepared::new(&parsed, &mappings, Some("email"));
+        let prepared = Prepared::new(&parsed, &mappings, &[], Some("email"));
         assert_eq!((prepared.results.len(), prepared.errors, prepared.valid()), (3, 1, 2));
         assert_eq!(prepared.duplicates.iter().copied().collect::<Vec<_>>(), [0, 2]);
         // Name and e-mail have values; nothing fills the first name, the phone or the notes.
         let shown: Vec<&str> = prepared.shown_fields.iter().map(|&field| clients.fields[field].key).collect();
         assert_eq!(shown, ["last_name", "email"]);
         // Adding blindly looks for no duplicate.
-        assert!(Prepared::new(&parsed, &mappings, None).duplicates.is_empty());
+        assert!(Prepared::new(&parsed, &mappings, &[], None).duplicates.is_empty());
     }
 }

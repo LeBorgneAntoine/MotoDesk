@@ -294,3 +294,36 @@ fn money_reads_the_french_way() {
     assert_eq!(euros(123_456_789), "1\u{202f}234\u{202f}567,89 €");
     assert_eq!(euros(-5), "-0,05 €");
 }
+
+#[tokio::test]
+async fn vehicles_are_asked_about_by_the_shops_own_categories() {
+    let state = shop().await;
+    // « moto » was renamed, and « quad » added.
+    crate::local_server::test_support::sort_vehicles_into(&state, &[("moto", "Deux-roues"), ("quad", "Quad")]).await;
+    for (id, kind, make) in [("v1", "moto", "Honda"), ("v2", "quad", "CFMoto")] {
+        run_sql(
+            &state,
+            &format!(
+                "INSERT INTO vehicles (id, vehicle_type, make, model, is_stock, created_at, updated_at)
+                 VALUES ('{id}', '{kind}', '{make}', 'X', 1, '2026-01-01', '2026-01-01')"
+            ),
+        )
+        .await;
+    }
+    let text = |value: &str| Cell::Text(value.into());
+
+    // By name or by key, and read back by name.
+    for word in ["Deux-roues", "deux-roues", "moto"] {
+        let wanted = spec(json!({ "dataset": "vehicles", "columns": ["type", "make"], "where": [{ "field": "type", "op": "eq", "value": word }] }));
+        let table = run(&state.data_dir, &wanted).await.unwrap();
+        assert_eq!(table.rows, [[text("Deux-roues"), text("Honda")]], "{word}");
+        assert!(table.description.contains("Type : Deux-roues"), "{}", table.description);
+    }
+    let counted = spec(json!({ "dataset": "vehicles", "group_by": ["type"], "totals": [{ "fn": "count" }] }));
+    let table = run(&state.data_dir, &counted).await.unwrap();
+    assert_eq!(table.rows, [[text("Deux-roues"), Cell::Number(1)], [text("Quad"), Cell::Number(1)]]);
+
+    let gone = spec(json!({ "dataset": "vehicles", "where": [{ "field": "type", "op": "eq", "value": "Vélo" }] }));
+    let refused = run(&state.data_dir, &gone).await.unwrap_err();
+    assert!(refused.0.contains("moto « Deux-roues »|quad « Quad »"), "{}", refused.0);
+}

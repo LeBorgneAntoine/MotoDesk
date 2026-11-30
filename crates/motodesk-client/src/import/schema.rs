@@ -59,6 +59,8 @@ pub enum FieldType {
     Flag,
     /// One of these `(stored value, label)`.
     Choice(&'static [(&'static str, &'static str)]),
+    /// One of the categories the shop sorts its vehicles into: its own list, which it edits.
+    VehicleType,
     /// A row of another table, found by one of its columns.
     Reference(RefTarget),
 }
@@ -73,7 +75,7 @@ impl FieldType {
             FieldType::Quantity => "quantité",
             FieldType::Rate => "taux (%)",
             FieldType::Flag => "oui / non",
-            FieldType::Choice(_) => "liste",
+            FieldType::Choice(_) | FieldType::VehicleType => "liste",
             FieldType::Reference(_) => "référence",
         }
     }
@@ -148,8 +150,6 @@ const PRODUCT_UNITS: &[(&str, &str)] = &[
     ("hour", "Heure"),
     ("service", "Service"),
 ];
-
-const VEHICLE_TYPES: &[(&str, &str)] = &[("moto", "Moto"), ("bicycle", "Vélo"), ("electric", "Électrique")];
 
 const SALE_STATUSES: &[(&str, &str)] = &[
     ("draft", "Brouillon"),
@@ -231,7 +231,7 @@ const VEHICLES: Entity = Entity {
             hint: "Rattaché à la table des clients. Colonne `owner` = e-mail ou téléphone ; `client_id` = identifiant.",
             ..field("owner", "Propriétaire", FieldType::Reference(RefTarget::Clients))
         },
-        field("vehicle_type", "Type", FieldType::Choice(VEHICLE_TYPES)),
+        field("vehicle_type", "Type", FieldType::VehicleType),
         Field { required: true, ..field("make", "Marque", FieldType::Text) },
         Field { required: true, ..field("model", "Modèle", FieldType::Text) },
         field("year", "Année", FieldType::Integer),

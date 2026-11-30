@@ -12,6 +12,7 @@ use super::actions::{self, Api, Asked, Change, Line, LineAsked, Proposal, Record
 use super::catalog;
 use super::mask::Vault;
 use super::query::{self, QuerySpec, Table, MAX_LIMIT};
+use crate::local_server::routes::vehicle_categories::Category;
 
 const MAX_QUESTIONS: usize = 10;
 const MAX_BLOCKS: usize = 20;
@@ -321,6 +322,8 @@ pub struct Toolbox {
     /// To read the records a proposal would change.
     api: Api,
     proposals: usize,
+    /// The shop's vehicle categories, which the model is told of.
+    pub categories: Vec<Category>,
     pub vault: Vault,
     answers: Vec<Answered>,
     /// The pages laid, as the model should remember them in later messages.
@@ -407,8 +410,8 @@ pub fn step_label(name: &str, arguments: &str) -> String {
     }
 }
 
-/// The tools as the model is told about them.
-pub fn definitions() -> Value {
+/// The tools as the model is told about them, in this shop.
+pub fn definitions(shop: &[Category]) -> Value {
     let filter = json!({
         "type": "object",
         "properties": {
@@ -428,7 +431,7 @@ pub fn definitions() -> Value {
                      Sans group_by ni totals : une liste des colonnes demandées. Avec : un calcul. \
                      Pour compter : {{\"dataset\":\"clients\",\"totals\":[{{\"fn\":\"count\",\"name\":\"nombre\"}}]}}. Une date se regroupe par `date:month` ou `date:year`. \
                      Pour chercher un nom, utiliser contains sur le champ client. Les montants sont en euros.\nJeux de données :{}",
-                    catalog::describe()
+                    catalog::describe(shop)
                 ),
                 "parameters": {
                     "type": "object",
@@ -496,7 +499,7 @@ Blocs, chacun avec son `type` :\n\
             "type": "function",
             "function": {
                 "name": "propose",
-                "description": actions::describe(),
+                "description": actions::describe(shop),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -518,8 +521,8 @@ Blocs, chacun avec son `type` :\n\
 }
 
 impl Toolbox {
-    pub fn new(data_dir: PathBuf, level: DataAccess, vault: Vault, api: Api) -> Self {
-        Self { data_dir, level, api, proposals: 0, vault, answers: Vec::new(), notes: Vec::new() }
+    pub fn new(data_dir: PathBuf, level: DataAccess, vault: Vault, api: Api, categories: Vec<Category>) -> Self {
+        Self { data_dir, level, api, categories, proposals: 0, vault, answers: Vec::new(), notes: Vec::new() }
     }
 
     /// Whether the model is offered the tools at all. The placeholders of earlier answers are
@@ -911,7 +914,7 @@ mod tests {
 
     #[test]
     fn no_parameter_of_a_tool_is_a_reserved_word() {
-        let tools = definitions();
+        let tools = definitions(&crate::local_server::routes::vehicle_categories::defaults());
         let mut names = Vec::new();
         parameter_names(&tools, &mut names);
         assert!(names.contains(&"dataset") && names.contains(&"name"), "{names:?}");

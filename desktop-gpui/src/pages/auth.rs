@@ -270,7 +270,7 @@ impl AuthPage {
                     this.address_shown |= error.code == "no_network";
                     this.error = Some(
                         if error.code == "cloud_required" {
-                            "Le serveur cloud n'est pas accessible. Vérifiez votre connexion internet et l'adresse du serveur (Réglages › Synchronisation).".to_string()
+                            "Le serveur cloud n'est pas accessible. Vérifiez votre connexion internet et l'adresse du serveur (Paramètres › Synchronisation).".to_string()
                         } else {
                             humanize_error(&error, "Erreur inattendue, veuillez réessayer.")
                         }
@@ -591,7 +591,7 @@ impl AuthPage {
         let m = cx.ui().m;
         let form = col().gap(m.space_4).child(Self::head(
             "Créer le réseau local",
-            "Créez l'administrateur du réseau de l'atelier. Aucune connexion internet n'est nécessaire ; vous pourrez passer en ligne plus tard depuis les réglages.",
+            "Créez l'administrateur du réseau de l'atelier. Aucune connexion internet n'est nécessaire ; vous pourrez passer en ligne plus tard depuis les paramètres.",
             cx,
         ));
         match state {

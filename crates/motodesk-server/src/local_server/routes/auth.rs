@@ -314,7 +314,7 @@ async fn local_restore(
 ) -> LocalResult<Json<crate::local_server::backup::RestoreResult>> {
     if !crate::local_server::local_accounts::status(&state.db).await?.can_setup {
         return Err(LocalError::Conflict(
-            "Ce poste est déjà configuré : la restauration se fait dans Réglages › Sauvegardes.".into(),
+            "Ce poste est déjà configuré : la restauration se fait dans Paramètres › Sauvegardes.".into(),
         ));
     }
     let path = std::path::PathBuf::from(input.path);
@@ -447,7 +447,7 @@ pub(crate) async fn promote_inner(
 }
 
 /// Send the company identity entered offline (legal name, logo) to the cloud.
-/// Best-effort: it can be entered again in Réglages.
+/// Best-effort: it can be entered again in Paramètres.
 async fn push_identity(state: &SharedState, base: &str, token: &str) {
     type Identity = (Option<String>, Option<String>, Option<Vec<u8>>, Option<String>);
     let row: Option<Identity> = sqlx::query_as(

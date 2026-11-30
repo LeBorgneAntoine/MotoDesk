@@ -280,6 +280,8 @@ pub async fn create_stock_vehicle(api: &Api, input: &VehicleInput) -> ApiResult<
 /// A vehicle the buyer hands over: a negative line on the invoice, and an entry in the stock.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Reprise {
+    /// The category it goes into the stock under; the shop's first when not said.
+    pub vehicle_type: Option<String>,
     pub make: String,
     pub model: String,
     pub vin_or_serial: Option<String>,

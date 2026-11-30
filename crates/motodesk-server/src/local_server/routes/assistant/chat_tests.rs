@@ -1325,3 +1325,34 @@ async fn a_page_laid_without_a_word_says_so_on_screen() {
     assert_eq!(deltas(&events), ["Le résultat est affiché sur le canevas."]);
     desk.close();
 }
+
+#[tokio::test]
+async fn the_model_is_told_the_shops_vehicle_categories_and_proposes_in_them() {
+    let (openrouter, model) = stand_in().await;
+    let desk = Desk::with_key(&openrouter).await;
+    crate::local_server::test_support::sort_vehicles_into(&desk.state, &[("moto", "Moto"), ("quad-electrique", "Quad électrique")]).await;
+    a_client(&desk).await;
+    allow(&desk, "protected").await;
+
+    model.will_answer(calling("query", json!({ "dataset": "clients", "columns": ["client"] })));
+    model.will_answer(calling(
+        "propose",
+        json!({ "action": "create_vehicle", "client": { "source": "q1" }, "fields": { "make": "CFMoto", "model": "CForce", "vehicle_type": "Quad électrique" } }),
+    ));
+    model.will_answer(saying(&["Voici ma proposition."]));
+    let events = desk.chat(None, "Ajoute son quad").await;
+
+    // Told to both tools that take a vehicle type.
+    let told = model.calls()[0].body["tools"].to_string();
+    assert_eq!(told.matches("moto « Moto »|quad-electrique « Quad électrique »").count(), 2, "{told}");
+    assert!(!told.contains("bicycle"), "{told}");
+
+    let page = pages(&events).into_iter().find(|page| page["blocks"][0]["type"] == "proposal").expect("a proposal");
+    let block = &page["blocks"][0];
+    assert!(block["changes"].as_array().unwrap().contains(&json!({ "label": "Type", "before": null, "after": "Quad électrique" })), "{block}");
+    let (status, artifact) = decide(&desk, block["id"].as_str().unwrap(), "confirm").await;
+    assert_eq!(status, 200);
+    assert_eq!(artifact["payload"]["blocks"][0]["status"], "applied", "{artifact}");
+    assert_eq!(count(&desk, "SELECT COUNT(*) FROM vehicles WHERE make = 'CFMoto' AND vehicle_type = 'quad-electrique'").await, 1);
+    desk.close();
+}

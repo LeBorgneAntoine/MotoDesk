@@ -56,6 +56,7 @@ struct Sell {
     buyer: ComboModel,
     buyer_searches: usize,
     with_reprise: bool,
+    kind: SelectModel,
     make: TextModel,
     model: TextModel,
     vin: TextModel,
@@ -526,6 +527,7 @@ impl ParcPage {
             buyer: buyer.clone(),
             buyer_searches: 0,
             with_reprise: false,
+            kind: vehicle::type_select(None, window, cx),
             make: line(window, cx),
             model: line(window, cx),
             vin: line(window, cx),
@@ -575,7 +577,10 @@ impl ParcPage {
                                 FormField::new("VIN").child(Input::new(&sell.vin).mono()),
                                 FormField::new("Plaque").child(Input::new(&sell.plate).mono()),
                             ))
-                            .child(FormField::new("Valeur de reprise HT (€)").child(Input::new(&sell.value)))
+                            .child(pair(
+                                FormField::new("Type").child(Select::new(&sell.kind)),
+                                FormField::new("Valeur de reprise HT (€)").child(Input::new(&sell.value)),
+                            ))
                         }),
                 )
             },
@@ -639,6 +644,7 @@ impl ParcPage {
         // A trade-in counts only once it names a vehicle.
         let reprise = match (sell.with_reprise, sell.make.trimmed(cx), sell.model.trimmed(cx)) {
             (true, Some(make), Some(model)) => Some(Reprise {
+                vehicle_type: sell.kind.value(cx),
                 make,
                 model,
                 vin_or_serial: sell.vin.trimmed(cx),

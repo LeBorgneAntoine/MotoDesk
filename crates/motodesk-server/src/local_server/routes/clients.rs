@@ -165,7 +165,7 @@ async fn insert_vehicle_in(
 ) -> LocalResult<Value> {
     let body = &validated_vehicle(body, true)?;
     // Here, so that a bike taken in exchange is held to it as well.
-    vehicle_categories::check(&mut **tx, &body.vehicle_type).await?;
+    let kind = vehicle_categories::for_new_vehicle(&mut **tx, &body.vehicle_type).await?;
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let is_stock = if force_stock {
@@ -185,7 +185,7 @@ async fn insert_vehicle_in(
     )
     .bind(id.to_string())
     .bind(client_id)
-    .bind(body.vehicle_type.as_deref().unwrap_or("moto"))
+    .bind(&kind)
     .bind(body.make.as_deref().unwrap_or(""))
     .bind(body.model.as_deref().unwrap_or(""))
     .bind(body.year)
@@ -1220,6 +1220,58 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((vehicles, sales), (1, 0), "neither the bike taken in exchange nor the invoice");
+    }
+
+    #[tokio::test]
+    async fn a_trade_in_takes_the_category_chosen_and_the_shops_first_when_none_is() {
+        let state = shop().await;
+        // A shop that sells no motorbike: « moto » is not one of its categories.
+        crate::local_server::test_support::sort_vehicles_into(&state, &[("scooter", "Scooter"), ("quad", "Quad")]).await;
+        let (_, Json(buyer)) = create(State(state.clone()), Json(client_input("Martin"))).await.unwrap();
+
+        for (vin, chosen) in [("VINCHOISI", Some("quad")), ("VINSANSTYPE", None)] {
+            let (_, Json(stock)) = create_stock_vehicle(
+                State(state.clone()),
+                Json(VehicleBody {
+                    is_stock: Some(true),
+                    vehicle_type: None,
+                    vin_or_serial: None,
+                    plate_number: None,
+                    selling_price_ttc_cents: Some(120_000),
+                    ..vehicle_body()
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stock["vehicle_type"], "scooter");
+            let _ = sell_stock_vehicle(
+                State(state.clone()),
+                Path(Uuid::parse_str(stock["id"].as_str().unwrap()).unwrap()),
+                Json(SellBody {
+                    client_id: buyer["id"].as_str().unwrap().to_string(),
+                    vat_rate_bp: Some(2_000),
+                    reprise: Some(RepriseBody {
+                        make: "Honda".into(),
+                        model: "CBF".into(),
+                        vehicle_type: chosen.map(str::to_string),
+                        vin_or_serial: Some(vin.into()),
+                        plate_number: None,
+                        purchase_price_ht_cents: 40_000,
+                        selling_price_ttc_cents: None,
+                        vat_rate_bp: Some(2_000),
+                        year: None,
+                    }),
+                }),
+            )
+            .await
+            .unwrap();
+            let (kind,): (String,) = sqlx::query_as("SELECT vehicle_type FROM vehicles WHERE vin_or_serial = $1")
+                .bind(vin)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+            assert_eq!(kind, chosen.unwrap_or("scooter"));
+        }
     }
 
     #[tokio::test]
