@@ -724,7 +724,7 @@ impl AssistantPage {
             .unwrap_or_else(|| "Ajoutez une clé API pour parler au modèle. Les suggestions restent une démonstration du canevas.".to_string());
         div().flex_none().child(
             Alert::info().flush().title("OpenRouter non configuré").child(
-                col().gap(m.space_1).items_start().child(reason).child(Button::new("assistant-open-settings").link().small().label("Ouvrir les réglages").on_click(|_, _, cx| open_settings(cx))),
+                col().gap(m.space_1).items_start().child(reason).child(Button::new("assistant-open-settings").link().small().label("Ouvrir les paramètres").on_click(|_, _, cx| open_settings(cx))),
             ),
         )
     }
@@ -843,7 +843,7 @@ impl AssistantPage {
                 .gap(m.space_2)
                 .child(alert)
                 .when(admin, |this| {
-                    this.child(row().justify_end().child(Button::new("assistant-enable").label("Ouvrir les réglages").on_click(|_, _, cx| open_settings(cx))))
+                    this.child(row().justify_end().child(Button::new("assistant-enable").label("Ouvrir les paramètres").on_click(|_, _, cx| open_settings(cx))))
                 })
                 .into_any_element();
         }

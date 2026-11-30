@@ -162,6 +162,18 @@ pub async fn execute(state: &SharedState, sql: &str) {
     sqlx::query(sql).execute(&state.db).await.unwrap();
 }
 
+/// Give the shop its own vehicle categories, as keys and names.
+pub async fn sort_vehicles_into(state: &SharedState, categories: &[(&str, &str)]) {
+    let list: Vec<_> = categories.iter().map(|(key, label)| json!({ "key": key, "label": label, "icon": "bike" })).collect();
+    sqlx::query("INSERT INTO app_settings (key, value, updated_at) VALUES ($1, $2, $3)")
+        .bind(crate::local_server::routes::vehicle_categories::SETTING)
+        .bind(json!(list).to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&state.db)
+        .await
+        .unwrap();
+}
+
 /// How many changes have been announced.
 pub async fn announcements(state: &SharedState) -> i64 {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM change_log").fetch_one(&state.db).await.unwrap();

@@ -135,7 +135,7 @@ async fn request(run: &Run) -> LocalResult<reqwest::Response> {
     // Only providers that neither keep what is sent for later nor train on it.
     body.insert("provider".into(), json!({ "data_collection": "deny" }));
     if run.tools.offered() {
-        body.insert("tools".into(), tools::definitions());
+        body.insert("tools".into(), tools::definitions(&run.tools.categories));
     }
 
     let response = llm_client()
@@ -297,7 +297,7 @@ pub async fn run(run: &mut Run, events: &mpsc::Sender<AgentEvent>) -> LocalResul
         }
         refused_rounds = if refused == answered.calls.len() { refused_rounds + 1 } else { 0 };
         if refused_rounds >= MAX_REFUSED_ROUNDS {
-            stopped = "Je n'arrive pas à lire les données pour répondre à cette demande. Reformulez-la, ou essayez un autre modèle dans les réglages.";
+            stopped = "Je n'arrive pas à lire les données pour répondre à cette demande. Reformulez-la, ou essayez un autre modèle dans les paramètres.";
             break;
         }
     }

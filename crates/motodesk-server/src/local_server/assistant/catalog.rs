@@ -1,6 +1,8 @@
 //! What the assistant may read: a closed list of datasets and their fields. A query can name
 //! nothing else, and every field says whether it holds something about a person.
 
+use crate::local_server::routes::vehicle_categories::Category;
+
 /// A thing of the shop a value can point at, and that the screen can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entity {
@@ -52,6 +54,8 @@ pub enum Kind {
     Record(Entity),
     /// One of a short list of words the database holds.
     Choice(&'static [(&'static str, &'static str)]),
+    /// One of the categories the shop sorts its vehicles into: its own list, which it edits.
+    VehicleType,
 }
 
 impl Kind {
@@ -66,7 +70,7 @@ impl Kind {
             Kind::Date => "date",
             Kind::Flag => "flag",
             Kind::Record(entity) => entity.name(),
-            Kind::Choice(_) => "choice",
+            Kind::Choice(_) | Kind::VehicleType => "choice",
         }
     }
 
@@ -210,8 +214,6 @@ pub const SALE_STATUSES: &[(&str, &str)] = &[
     ("credit_note", "Avoir"),
 ];
 
-pub const VEHICLE_TYPES: &[(&str, &str)] = &[("moto", "Moto"), ("bicycle", "Vélo"), ("electric", "Électrique")];
-
 pub const ORDER_STATUSES: &[(&str, &str)] = &[
     ("pending", "En attente"),
     ("in_progress", "En cours"),
@@ -346,7 +348,7 @@ pub static DATASETS: &[Dataset] = &[
         base: "v.deleted_at IS NULL",
         fields: &[
             record("vehicle", "Véhicule", Entity::Vehicle, "v.id", VEHICLE_NAME),
-            field("type", "Type", Kind::Choice(VEHICLE_TYPES), "v.vehicle_type"),
+            field("type", "Type", Kind::VehicleType, "v.vehicle_type"),
             field("make", "Marque", Kind::Text, "v.make"),
             field("model", "Modèle", Kind::Text, "v.model"),
             field("year", "Année", Kind::Year, "v.year"),
@@ -487,8 +489,14 @@ pub fn dataset(name: &str) -> Option<&'static Dataset> {
     DATASETS.iter().find(|dataset| dataset.name == name)
 }
 
+/// The shop's categories as the model reads them: what it writes, and what the person calls it.
+pub fn vehicle_type_words(shop: &[Category]) -> String {
+    let words: Vec<String> = shop.iter().map(|category| format!("{} « {} »", category.key, category.label)).collect();
+    words.join("|")
+}
+
 /// The catalogue as the model reads it, in the description of the query tool.
-pub fn describe() -> String {
+pub fn describe(shop: &[Category]) -> String {
     let mut out = String::new();
     for dataset in DATASETS {
         out.push_str(&format!("\n- {} : {}", dataset.name, dataset.about));
@@ -500,6 +508,9 @@ pub fn describe() -> String {
                 if let Kind::Choice(words) = field.kind {
                     let words: Vec<&str> = words.iter().map(|(word, _)| *word).collect();
                     text.push_str(&format!(" = {}", words.join("|")));
+                }
+                if field.kind == Kind::VehicleType {
+                    text.push_str(&format!(" = {}", vehicle_type_words(shop)));
                 }
                 if !field.about.is_empty() {
                     text.push_str(&format!(" ; {}", field.about));

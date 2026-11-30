@@ -446,7 +446,7 @@ pub(crate) async fn validate(
         // document that cannot be corrected except by credit note.
         let labels: Vec<&str> = check.missing.iter().map(|m| m.label.as_str()).collect();
         return Err(LocalError::BadRequest(format!(
-            "profil d'entreprise incomplet : {}. Complétez Réglages › Légal & fiscal avant de valider.",
+            "profil d'entreprise incomplet : {}. Complétez Paramètres › Légal & fiscal avant de valider.",
             labels.join(", ")
         )));
     }
@@ -614,7 +614,7 @@ pub(crate) async fn credit_note(
     if !check.complete {
         let labels: Vec<&str> = check.missing.iter().map(|m| m.label.as_str()).collect();
         return Err(LocalError::BadRequest(format!(
-            "profil d'entreprise incomplet : {}. Complétez Réglages › Légal & fiscal avant d'émettre un avoir.",
+            "profil d'entreprise incomplet : {}. Complétez Paramètres › Légal & fiscal avant d'émettre un avoir.",
             labels.join(", ")
         )));
     }
@@ -944,7 +944,7 @@ pub(crate) async fn seal_in_tx(
     // sealed here. A credit note is let through: it mirrors what the corrected document charged.
     if !profile.vat_subject && kind != DocumentKind::CreditNote && lines.iter().any(|line| line.vat_rate_bp != 0) {
         return Err(LocalError::BadRequest(
-            "votre entreprise n'est pas assujettie à la TVA (Réglages › Légal & fiscal) : mettez la TVA de chaque ligne à 0 % avant de valider."
+            "votre entreprise n'est pas assujettie à la TVA (Paramètres › Légal & fiscal) : mettez la TVA de chaque ligne à 0 % avant de valider."
                 .into(),
         ));
     }

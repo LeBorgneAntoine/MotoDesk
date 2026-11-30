@@ -445,13 +445,13 @@ impl Shell {
         if let Some(blocker) = self.profile.as_ref().and_then(ProfileCheck::blocker) {
             notices.push(
                 Notification::new("fiscal.profile", Status::Warning, "Profil fiscal incomplet")
-                    .body(format!("{blocker}. Complétez Réglages › Légal & fiscal avant de valider une facture."))
-                    .action(go("Ouvrir les réglages", router::SETTINGS, Some(("cat", "legal")))),
+                    .body(format!("{blocker}. Complétez Paramètres › Légal & fiscal avant de valider une facture."))
+                    .action(go("Ouvrir les paramètres", router::SETTINGS, Some(("cat", "legal")))),
             );
         } else if !till && !till_hint_dismissed {
             notices.push(
                 Notification::new("till.hint", Status::Info, "Caisse")
-                    .body("Cet ordinateur n'est pas encore une caisse. Activez-la dans Réglages › Caisse si vous encaissez au comptoir.")
+                    .body("Cet ordinateur n'est pas encore une caisse. Activez-la dans Paramètres › Caisse si vous encaissez au comptoir.")
                     .action(go("Configurer", router::SETTINGS, Some(("cat", "caisse"))))
                     .action(Action::new("Plus tard", |_, cx| NoticesState::global(cx).update(cx, |notices, cx| notices.dismiss_till_hint(cx))).keeps_open()),
             );

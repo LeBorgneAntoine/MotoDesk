@@ -34,7 +34,7 @@ Motodesk remplace les outils séparés d'un magasin de deux-roues (fichier clien
 Trois principes guident sa conception :
 
 - **Hors ligne d'abord.** Chaque poste embarque sa propre base et son propre serveur local. Le magasin vend et répare même sans internet ; la synchronisation rattrape ensuite le retard.
-- **Seul, en réseau ou en ligne.** Motodesk démarre sans aucun serveur (interrupteur *Local* de l'écran d'accès : un identifiant et un mot de passe créent le réseau de l'atelier), et peut être mis en ligne plus tard, sans ressaisie, depuis *Réglages › Synchronisation*.
+- **Seul, en réseau ou en ligne.** Motodesk démarre sans aucun serveur (interrupteur *Local* de l'écran d'accès : un identifiant et un mot de passe créent le réseau de l'atelier), et peut être mis en ligne plus tard, sans ressaisie, depuis *Paramètres › Synchronisation*.
 - **Une caisse conçue pour le contrôle fiscal.** Les ventes sont écrites dans un journal infalsifiable (chaîné par empreintes et signé), conformément aux exigences françaises sur les logiciels de caisse.
 - **Des données qui appartiennent au magasin.** Sauvegarde chiffrée sur un simple fichier, restauration sur un nouveau poste, reprise depuis un ancien logiciel de gestion.
 
@@ -148,7 +148,7 @@ cargo run -p motodesk-gpui
 | `MOTODESK_FISCAL_NO_KEYCHAIN` | Désactive le trousseau système (tests et développement). |
 | `MOTODESK_PROFILE` | Fait tourner une copie isolée de l'application : secrets sous un nom de trousseau propre, sans reprise des données d'une installation précédente. |
 
-Sans `MOTODESK_CLOUD_URL`, une version pointe sur `http://127.0.0.1:8080`, ce qui ne convient qu'au développement : une version de production compilée ainsi l'indique dans *Réglages › Synchronisation* et ne synchronise pas.
+Sans `MOTODESK_CLOUD_URL`, une version pointe sur `http://127.0.0.1:8080`, ce qui ne convient qu'au développement : une version de production compilée ainsi l'indique dans *Paramètres › Synchronisation* et ne synchronise pas.
 
 ## Tests et qualité
 
@@ -176,7 +176,7 @@ Publier une version aux installations existantes (installateur signé, notes de 
 
 ## Exploitation
 
-- **Sauvegarde et nouveau poste.** *Réglages › Sauvegardes* (administrateur) : un fichier `.mgbak` chiffré ; les sauvegardes automatiques demandent un mot de passe que vous choisissez et conservez ailleurs. À la restauration, la base remplacée est gardée à côté. Détails dans [`docs/migration/CUTOVER.md`](docs/migration/CUTOVER.md).
+- **Sauvegarde et nouveau poste.** *Paramètres › Sauvegardes* (administrateur) : un fichier `.mgbak` chiffré ; les sauvegardes automatiques demandent un mot de passe que vous choisissez et conservez ailleurs. À la restauration, la base remplacée est gardée à côté. Détails dans [`docs/migration/CUTOVER.md`](docs/migration/CUTOVER.md).
 - **Clé de signature de caisse perdue.** L'outil en ligne de commande `motodesk-keytool` diagnostique la clé de chaque caisse et la répare en déclarant la nouvelle clé dans le journal, sans casser la chaîne :
 
   ```powershell

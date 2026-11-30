@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::local_server::error::{LocalError, LocalResult};
+use crate::local_server::routes::vehicle_categories;
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log::append;
 
@@ -1032,6 +1033,12 @@ async fn import_vehicle(
         None => return Err("Modèle requis".to_string()),
     };
 
+    let vehicle_type = get_str(row, "vehicle_type");
+    // Refused by the preview too. A new vehicle with none takes the shop's first.
+    let new_type = vehicle_categories::for_new_vehicle(&state.db, &vehicle_type)
+        .await
+        .map_err(|e| e.to_string())?;
+
     let plan = classify(state, req, "vehicles", row)
         .await
         .map_err(|e| e.to_string())?;
@@ -1069,7 +1076,6 @@ async fn import_vehicle(
     }
 
     let now = Utc::now().to_rfc3339();
-    let vehicle_type = get_str(row, "vehicle_type");
     let year = get_i64(row, "year");
     let cc = get_i64(row, "cylinder_capacity");
     let vin = get_str(row, "vin_or_serial");
@@ -1088,7 +1094,7 @@ async fn import_vehicle(
         )
         .bind(&id)
         .bind(&client_id)
-        .bind(vehicle_type.as_deref().unwrap_or("moto"))
+        .bind(&new_type)
         .bind(&make)
         .bind(&model)
         .bind(&year)
@@ -2168,5 +2174,28 @@ mod tests {
         .unwrap();
         assert_eq!(r.errored, 1, "unresolved reference flagged as error");
         assert_eq!(r.inserted, 0);
+    }
+
+    #[tokio::test]
+    async fn vehicles_are_imported_into_the_shops_categories() {
+        let state = test_state().await;
+        crate::local_server::test_support::sort_vehicles_into(&state, &[("scooter", "Scooter"), ("quad", "Quad")]).await;
+        let vehicle = |vin: &str, kind: Option<&str>| {
+            let mut vehicle = row(json!({ "make": "Honda", "model": "X", "vin_or_serial": vin }));
+            if let Some(kind) = kind {
+                vehicle.insert("vehicle_type".into(), json!(kind));
+            }
+            vehicle
+        };
+        let rows = vec![vehicle("A1", Some("quad")), vehicle("B2", None), vehicle("C3", Some("moto"))];
+
+        // The preview says the same as the import.
+        for write in [false, true] {
+            let r = run(&state, &req("vehicles", "insert", "vin_or_serial", true, rows.clone()), write).await.unwrap();
+            assert_eq!((r.inserted, r.errored), (2, 1), "{write} {:?}", r.rows);
+        }
+        assert_eq!(scalar_i64(&state, "SELECT COUNT(*) FROM vehicles WHERE vin_or_serial = 'A1' AND vehicle_type = 'quad'").await, 1);
+        assert_eq!(scalar_i64(&state, "SELECT COUNT(*) FROM vehicles WHERE vin_or_serial = 'B2' AND vehicle_type = 'scooter'").await, 1);
+        assert_eq!(scalar_i64(&state, "SELECT COUNT(*) FROM vehicles").await, 2);
     }
 }

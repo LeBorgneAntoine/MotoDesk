@@ -4,7 +4,7 @@ Mode till de Motodesk : un appareil désigné devient un comptoir tactile, branc
 
 ## Activer l'appareil
 
-1. Réglages › **Caisse** (administrateur).
+1. Paramètres › **Caisse** (administrateur).
 2. Cocher **Utiliser cet appareil comme caisse**.
 3. Le réglage est local à la machine (`pos.store.json`). Il ne se synchronise pas vers les autres postes.
 4. Au prochain démarrage (ou via *Ouvrir la caisse maintenant*), l'encaissement s'ouvre en plein écran.

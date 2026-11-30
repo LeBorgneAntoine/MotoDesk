@@ -160,7 +160,7 @@ assujetti ou la mention d'exonération de l'article 293 B du CGI, et enfin les
 conditions de pénalités de retard assorties de l'indemnité forfaitaire de
 recouvrement de 40 € (C. com. art. L441-9, CGI ann. II art. 242 nonies A).
 Chaque manque est restitué avec le motif qui le rend obligatoire, et l'écran
-*Réglages* affiche la liste.
+*Paramètres* affiche la liste.
 
 Toute réimpression d'un document déjà émis porte la mention **DUPLICATA** en
 filigrane et fait l'objet d'une entrée `document_reprinted` au journal ; la

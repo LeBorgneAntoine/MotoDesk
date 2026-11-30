@@ -25,6 +25,7 @@ use crate::local_server::assistant::{self, ArtifactRow, Conversation, Conversati
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::local_accounts;
+use crate::local_server::routes::vehicle_categories;
 use crate::local_server::secrets;
 use crate::local_server::state::SharedState;
 
@@ -437,7 +438,8 @@ async fn chat(
     let user = assistant::append_message(&state.db, &conversation_id, "user", &message).await?;
     let history = assistant::history_for_model(&state.db, &conversation_id, level).await?;
     let vault = Vault::load(&state.db, &conversation_id).await?;
-    let tools = Toolbox::new(state.data_dir.clone(), level, vault, own_api(&state));
+    let categories = vehicle_categories::load(&state.db).await?;
+    let tools = Toolbox::new(state.data_dir.clone(), level, vault, own_api(&state), categories);
     let assistant_msg =
         assistant::append_message(&state.db, &conversation_id, "assistant", "").await?;
 

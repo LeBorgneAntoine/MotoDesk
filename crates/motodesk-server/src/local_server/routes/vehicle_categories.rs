@@ -59,11 +59,31 @@ pub async fn load<'e>(db: impl sqlx::SqliteExecutor<'e>) -> LocalResult<Vec<Cate
 
 /// Refuse a vehicle sorted into a category the shop does not have.
 pub async fn check<'e>(db: impl sqlx::SqliteExecutor<'e>, kind: &Option<String>) -> LocalResult<()> {
-    let Some(kind) = kind.as_deref() else { return Ok(()) };
-    if load(db).await?.iter().any(|category| category.key == kind) {
-        return Ok(());
+    if kind.is_some() {
+        for_new_vehicle(db, kind).await?;
     }
-    Err(LocalError::BadRequest(format!("Type de véhicule inconnu : « {kind} ».")))
+    Ok(())
+}
+
+/// The category of a new vehicle: the one asked for, refused when the shop does not have it, or
+/// the shop's first when none is.
+pub async fn for_new_vehicle<'e>(db: impl sqlx::SqliteExecutor<'e>, kind: &Option<String>) -> LocalResult<String> {
+    let categories = load(db).await?;
+    match kind.as_deref() {
+        // The list read is never empty.
+        None => Ok(categories[0].key.clone()),
+        Some(kind) if categories.iter().any(|category| category.key == kind) => Ok(kind.to_string()),
+        Some(kind) => Err(LocalError::BadRequest(format!("Type de véhicule inconnu : « {kind} »."))),
+    }
+}
+
+/// The category `word` names: by its name as the shop writes it, or by its key.
+pub fn find<'a>(categories: &'a [Category], word: &str) -> Option<&'a Category> {
+    let word = word.trim().to_lowercase();
+    categories
+        .iter()
+        .find(|category| category.label.to_lowercase() == word)
+        .or_else(|| categories.iter().find(|category| category.key == word))
 }
 
 pub fn router() -> Router<SharedState> {

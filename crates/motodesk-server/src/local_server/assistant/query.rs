@@ -12,9 +12,10 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteRow};
-use sqlx::{ConnectOptions as _, Connection as _, Row as _, SqliteConnection};
+use sqlx::{ConnectOptions as _, Row as _, SqliteConnection};
 
 use super::catalog::{self, Dataset, Entity, Field, Kind, Personal};
+use crate::local_server::routes::vehicle_categories::{self, Category};
 
 pub const DEFAULT_LIMIT: u32 = 200;
 pub const MAX_LIMIT: u32 = 1000;
@@ -210,7 +211,7 @@ fn date(value: &Value) -> Result<String, Refused> {
         .map_err(|_| refused(format!("Date attendue au format AAAA-MM-JJ, reçu {value}.")))
 }
 
-fn param(value: &Value, kind: Kind) -> Result<Param, Refused> {
+fn param(value: &Value, kind: Kind, shop: &[Category]) -> Result<Param, Refused> {
     match kind {
         Kind::Money | Kind::Price | Kind::Integer | Kind::Number | Kind::Year | Kind::Quantity => number(value, kind).map(Param::Number),
         Kind::Flag => match value.as_bool() {
@@ -227,6 +228,11 @@ fn param(value: &Value, kind: Kind) -> Result<Param, Refused> {
                 Err(refused(format!("Valeur inconnue {value} ; valeurs possibles : {}.", known.join(", "))))
             }
         }
+        // By key or by name: the model reads both, the database holds the key.
+        Kind::VehicleType => match vehicle_categories::find(shop, value.as_str().unwrap_or_default()) {
+            Some(category) => Ok(Param::Text(category.key.clone())),
+            None => Err(refused(format!("Valeur inconnue {value} ; valeurs possibles : {}.", catalog::vehicle_type_words(shop)))),
+        },
         Kind::Text | Kind::Record(_) => value
             .as_str()
             .map(|text| Param::Text(text.to_string()))
@@ -243,18 +249,25 @@ fn like(value: &Value) -> Result<Vec<Param>, Refused> {
 }
 
 /// The SQL of one condition on `sql` (the value) and `shown` (a record's name).
-fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params: &mut Vec<Param>) -> Result<String, Refused> {
+fn condition(
+    sql: &str,
+    shown: Option<&str>,
+    kind: Kind,
+    filter: &Filter,
+    shop: &[Category],
+    params: &mut Vec<Param>,
+) -> Result<String, Refused> {
     let ordered = kind.is_ordered();
     let compare = |symbol: &str, params: &mut Vec<Param>| -> Result<String, Refused> {
         if !ordered {
             return Err(refused(format!("« {} » ne se compare pas avec cet opérateur.", filter.field)));
         }
-        params.push(param(&filter.value, kind)?);
+        params.push(param(&filter.value, kind, shop)?);
         Ok(format!("{sql} {symbol} ?"))
     };
     Ok(match filter.op {
         Op::Eq | Op::Ne => {
-            let wanted = param(&filter.value, kind)?;
+            let wanted = param(&filter.value, kind, shop)?;
             // A record is named by its identifier or by what it is shown by.
             if let (Kind::Record(_), Some(shown)) = (kind, shown) {
                 params.push(wanted.clone());
@@ -276,8 +289,8 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
             if !ordered {
                 return Err(refused(format!("« {} » n'a pas d'intervalle.", filter.field)));
             }
-            params.push(param(&bounds[0], kind)?);
-            params.push(param(&bounds[1], kind)?);
+            params.push(param(&bounds[0], kind, shop)?);
+            params.push(param(&bounds[1], kind, shop)?);
             format!("{sql} BETWEEN ? AND ?")
         }
         Op::Contains => {
@@ -295,7 +308,7 @@ fn condition(sql: &str, shown: Option<&str>, kind: Kind, filter: &Filter, params
             let values = filter.value.as_array().filter(|values| !values.is_empty() && values.len() <= 500);
             let values = values.ok_or_else(|| refused("`in` attend une liste de 1 à 500 valeurs."))?;
             let marks = vec!["?"; values.len()].join(", ");
-            let wanted = values.iter().map(|value| param(value, kind)).collect::<Result<Vec<_>, _>>()?;
+            let wanted = values.iter().map(|value| param(value, kind, shop)).collect::<Result<Vec<_>, _>>()?;
             if let (Kind::Record(_), Some(shown)) = (kind, shown) {
                 params.extend(wanted.iter().cloned());
                 params.extend(wanted);
@@ -418,7 +431,7 @@ pub fn completed(spec: &QuerySpec) -> QuerySpec {
     spec
 }
 
-fn build(spec: &QuerySpec) -> Result<(Statement, Vec<Selected>, &'static Dataset), Refused> {
+fn build(spec: &QuerySpec, shop: &[Category]) -> Result<(Statement, Vec<Selected>, &'static Dataset), Refused> {
     let dataset = catalog::dataset(&spec.dataset).ok_or_else(|| {
         let names: Vec<&str> = catalog::DATASETS.iter().map(|dataset| dataset.name).collect();
         refused(format!("Jeu de données inconnu « {} » ; disponibles : {}.", spec.dataset, names.join(", ")))
@@ -468,7 +481,7 @@ fn build(spec: &QuerySpec) -> Result<(Statement, Vec<Selected>, &'static Dataset
     }
     for filter in &spec.filters {
         let field = known(dataset, &filter.field)?;
-        conditions.push(condition(field.sql, field.shown, field.kind, filter, &mut params)?);
+        conditions.push(condition(field.sql, field.shown, field.kind, filter, shop, &mut params)?);
     }
     let mut inner = format!("SELECT {} FROM {} WHERE {}", list.join(", "), dataset.from, conditions.join(" AND "));
 
@@ -486,7 +499,7 @@ fn build(spec: &QuerySpec) -> Result<(Statement, Vec<Selected>, &'static Dataset
                 .iter()
                 .find(|s| s.column.name == filter.field)
                 .ok_or_else(|| refused(format!("`having` porte sur un total : « {} » n'en est pas un.", filter.field)))?;
-            having.push(condition(&target.value, None, target.kind, filter, &mut params)?);
+            having.push(condition(&target.value, None, target.kind, filter, shop, &mut params)?);
         }
         inner.push_str(&format!(" HAVING {}", having.join(" AND ")));
     }
@@ -537,7 +550,7 @@ fn cell(row: &SqliteRow, i: usize, column: &Selected) -> Result<Cell, sqlx::Erro
                 None => Cell::Empty,
             }
         }
-        Kind::Text | Kind::Date | Kind::Choice(_) => row
+        Kind::Text | Kind::Date | Kind::Choice(_) | Kind::VehicleType => row
             .try_get::<Option<String>, _>(name.as_str())?
             .filter(|text| !text.is_empty())
             .map_or(Cell::Empty, Cell::Text),
@@ -573,30 +586,27 @@ async fn read(connection: &mut SqliteConnection, statement: &Statement, selected
 /// Answer a question from the database of `data_dir`, on a connection that cannot write.
 pub async fn run(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
     let spec = &completed(spec);
-    let (statement, selected, dataset) = build(spec)?;
-    answer(data_dir, spec, statement, selected, dataset).await
+    let (mut connection, shop) = open(data_dir).await?;
+    let (statement, selected, dataset) = build(spec, &shop)?;
+    answer(&mut connection, spec, statement, selected, dataset, &shop).await
 }
 
 /// The same question with every row it has, up to [`EXPORT_LIMIT`]: for a file or a sheet of
 /// paper. A question that asked for its first rows only (`limit`) still gets those.
 pub async fn run_whole(data_dir: &Path, spec: &QuerySpec) -> Result<Table, Refused> {
     let spec = &completed(spec);
-    let (mut statement, selected, dataset) = build(spec)?;
+    let (mut connection, shop) = open(data_dir).await?;
+    let (mut statement, selected, dataset) = build(spec, &shop)?;
     if spec.limit.is_none() {
         statement.limit = EXPORT_LIMIT;
     }
-    answer(data_dir, spec, statement, selected, dataset).await
+    answer(&mut connection, spec, statement, selected, dataset, &shop).await
 }
 
-async fn answer(
-    data_dir: &Path,
-    spec: &QuerySpec,
-    statement: Statement,
-    selected: Vec<Selected>,
-    dataset: &'static Dataset,
-) -> Result<Table, Refused> {
+/// A connection that cannot write, and the shop's vehicle categories as it holds them now.
+async fn open(data_dir: &Path) -> Result<(SqliteConnection, Vec<Category>), Refused> {
     let unreadable = |error: String| {
-        tracing::warn!(%error, dataset = dataset.name, "the assistant's query failed");
+        tracing::warn!(%error, "the assistant's query could not open the database");
         refused("La base n'a pas pu répondre à cette question.")
     };
     let options = SqliteConnectOptions::new()
@@ -605,8 +615,23 @@ async fn answer(
         .busy_timeout(Duration::from_secs(5))
         .disable_statement_logging();
     let mut connection = options.connect().await.map_err(|e| unreadable(e.to_string()))?;
-    let answer = tokio::time::timeout(TIMEOUT, read(&mut connection, &statement, &selected)).await;
-    let _ = connection.close().await;
+    let shop = vehicle_categories::load(&mut connection).await.map_err(|e| unreadable(e.to_string()))?;
+    Ok((connection, shop))
+}
+
+async fn answer(
+    connection: &mut SqliteConnection,
+    spec: &QuerySpec,
+    statement: Statement,
+    selected: Vec<Selected>,
+    dataset: &'static Dataset,
+    shop: &[Category],
+) -> Result<Table, Refused> {
+    let unreadable = |error: String| {
+        tracing::warn!(%error, dataset = dataset.name, "the assistant's query failed");
+        refused("La base n'a pas pu répondre à cette question.")
+    };
+    let answer = tokio::time::timeout(TIMEOUT, read(connection, &statement, &selected)).await;
     let (rows, row_count, totals) = match answer {
         Ok(answer) => answer.map_err(|e| unreadable(e.to_string()))?,
         Err(_) => return Err(refused("La question est trop longue à calculer : resserrez la période.")),
@@ -622,6 +647,10 @@ async fn answer(
                     (Cell::Text(code), Kind::Choice(words)) => {
                         Cell::Text(words.iter().find(|(word, _)| *word == code).map_or(code, |(_, shown)| shown.to_string()))
                     }
+                    (Cell::Text(code), Kind::VehicleType) => {
+                        let label = shop.iter().find(|category| category.key == code).map(|category| category.label.clone());
+                        Cell::Text(label.unwrap_or(code))
+                    }
                     (cell, _) => cell,
                 })
                 .collect()
@@ -629,7 +658,7 @@ async fn answer(
         .collect();
 
     Ok(Table {
-        description: describe(dataset, spec),
+        description: describe(dataset, spec, shop),
         columns: selected.into_iter().map(|s| s.column).collect(),
         rows,
         row_count,
@@ -654,8 +683,11 @@ pub fn euros(cents: i64) -> String {
     format!("{sign}{grouped},{:02} €", cents % 100)
 }
 
-fn written(value: &Value, kind: Kind) -> String {
+fn written(value: &Value, kind: Kind, shop: &[Category]) -> String {
     match (kind, value) {
+        (Kind::VehicleType, Value::String(word)) => {
+            vehicle_categories::find(shop, word).map_or(word.clone(), |category| category.label.clone())
+        }
         (Kind::Money | Kind::Price, value) => number(value, kind).map(euros).unwrap_or_else(|_| value.to_string()),
         (Kind::Date, Value::String(text)) => NaiveDate::parse_from_str(text, "%Y-%m-%d")
             .map(|day| day.format("%d/%m/%Y").to_string())
@@ -665,12 +697,12 @@ fn written(value: &Value, kind: Kind) -> String {
         }
         (_, Value::String(text)) => format!("« {text} »"),
         (_, Value::Bool(flag)) => if *flag { "oui".into() } else { "non".into() },
-        (_, Value::Array(values)) => values.iter().map(|value| written(value, kind)).collect::<Vec<_>>().join(", "),
+        (_, Value::Array(values)) => values.iter().map(|value| written(value, kind, shop)).collect::<Vec<_>>().join(", "),
         (_, value) => value.to_string(),
     }
 }
 
-fn phrase(label: &str, kind: Kind, filter: &Filter) -> String {
+fn phrase(label: &str, kind: Kind, filter: &Filter, shop: &[Category]) -> String {
     // A record chosen by its identifier: that means nothing to a reader.
     if matches!(kind, Kind::Record(_)) && matches!(filter.op, Op::Eq | Op::In | Op::Ne) {
         let values: Vec<&Value> = filter.value.as_array().map_or_else(|| vec![&filter.value], |all| all.iter().collect());
@@ -683,8 +715,8 @@ fn phrase(label: &str, kind: Kind, filter: &Filter) -> String {
             };
         }
     }
-    let value = || written(&filter.value, kind);
-    let pair = |i: usize| written(filter.value.get(i).unwrap_or(&Value::Null), kind);
+    let value = || written(&filter.value, kind, shop);
+    let pair = |i: usize| written(filter.value.get(i).unwrap_or(&Value::Null), kind, shop);
     match filter.op {
         Op::Eq => format!("{label} : {}", value()),
         Op::Ne => format!("{label} différent de {}", value()),
@@ -706,11 +738,11 @@ fn phrase(label: &str, kind: Kind, filter: &Filter) -> String {
 }
 
 /// « Paiements · Date du 01/10/2026 au 31/10/2026 · par Client · Total (Montant) > 300,00 € ».
-fn describe(dataset: &Dataset, spec: &QuerySpec) -> String {
+fn describe(dataset: &Dataset, spec: &QuerySpec, shop: &[Category]) -> String {
     let mut parts = vec![dataset.label.to_string()];
     for filter in &spec.filters {
         if let Some(field) = dataset.field(&filter.field) {
-            parts.push(phrase(field.label, field.kind, filter));
+            parts.push(phrase(field.label, field.kind, filter, shop));
         }
     }
     if !spec.group_by.is_empty() {
@@ -721,7 +753,7 @@ fn describe(dataset: &Dataset, spec: &QuerySpec) -> String {
         spec.totals.iter().filter_map(|wanted| total(dataset, wanted).ok().map(|s| (wanted.name.as_str(), s))).collect();
     for filter in &spec.having {
         if let Some(total) = totals.get(filter.field.as_str()) {
-            parts.push(phrase(&total.column.label, total.kind, filter));
+            parts.push(phrase(&total.column.label, total.kind, filter, shop));
         }
     }
     parts.join(" · ")

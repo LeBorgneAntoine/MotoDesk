@@ -44,10 +44,10 @@ pub fn to_stock() -> MenuEntry {
 
 const DOCUMENTATION: &str = "Motodesk est le système d'exploitation du magasin : clients, atelier, stock, ventes et comptabilité fiscale.\n\n\
 - **Ventes** — devis, factures, avoirs. Une validation scelle le document.\n\
-- **Caisse** — à activer par machine dans Réglages › Caisse.\n\
+- **Caisse** — à activer par machine dans Paramètres › Caisse.\n\
 - **Atelier** — colonnes En attente / En cours / Prêt / Facturé.\n\
 - **Comptabilité** — journaux, TVA, FEC, clôtures. La chaîne ISCA commence au premier document validé dans Motodesk.\n\
-- **Sauvegardes** — Réglages › Sauvegardes pour exporter la boutique vers un nouveau PC.\n\n\
+- **Sauvegardes** — Paramètres › Sauvegardes pour exporter la boutique vers un nouveau PC.\n\n\
 L'historique Motogest importé reste consultable ; il n'entre pas dans le journal fiscal de Motodesk.";
 
 const SHORTCUTS: &str = "- **Ctrl+N** — nouveau devis\n\

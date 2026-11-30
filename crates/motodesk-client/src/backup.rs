@@ -154,9 +154,9 @@ impl Reminder {
         match self {
             Reminder::NoAutomatic { days: None } => "Aucune sauvegarde n'a jamais été faite et aucune sauvegarde automatique n'est active : un incident sur ce poste ferait perdre les données de l'atelier. Choisissez un mot de passe de sauvegarde pour les activer.".into(),
             Reminder::NoAutomatic { days: Some(days) } => format!("La dernière sauvegarde date de {days} jours et aucune sauvegarde automatique n'est active. Choisissez un mot de passe de sauvegarde pour les activer."),
-            Reminder::Stale { days } => format!("La dernière sauvegarde automatique date de {days} jours : elles semblent s'être arrêtées. Vérifiez Réglages › Sauvegardes."),
-            Reminder::NoCopy => "Les sauvegardes restent sur le disque de ce poste : une panne ou un vol emporterait les données et les sauvegardes. Choisissez un dossier où les copier dans Réglages › Sauvegardes.".into(),
-            Reminder::CopyFailed => "La dernière sauvegarde n'a pas été copiée hors de ce poste. Vérifiez le disque ou le dossier dans Réglages › Sauvegardes.".into(),
+            Reminder::Stale { days } => format!("La dernière sauvegarde automatique date de {days} jours : elles semblent s'être arrêtées. Vérifiez Paramètres › Sauvegardes."),
+            Reminder::NoCopy => "Les sauvegardes restent sur le disque de ce poste : une panne ou un vol emporterait les données et les sauvegardes. Choisissez un dossier où les copier dans Paramètres › Sauvegardes.".into(),
+            Reminder::CopyFailed => "La dernière sauvegarde n'a pas été copiée hors de ce poste. Vérifiez le disque ou le dossier dans Paramètres › Sauvegardes.".into(),
         }
     }
 }

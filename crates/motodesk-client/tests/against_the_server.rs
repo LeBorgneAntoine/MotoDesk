@@ -894,7 +894,7 @@ async fn import_csv(api: &Client, entity: &str, mode: Mode, match_key: &str, tex
     let entity = import_schema::entity(entity).unwrap();
     let mappings = transforms::suggest_mappings(entity, &parsed.headers);
     assert!(transforms::unmapped_required(&mappings).is_empty(), "a required field has no column");
-    let results = transforms::transform(&parsed, &mappings);
+    let results = transforms::transform(&parsed, &mappings, &vehicle_categories::defaults());
     let (rows, index_map) = transforms::sendable(&results);
     let request = ImportRequest {
         entity: entity.id,

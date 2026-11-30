@@ -10,6 +10,7 @@ use unicode_normalization::UnicodeNormalization as _;
 use super::ImportResult;
 use super::csv::{ParsedCsv, to_csv};
 use super::schema::{Entity, Field, FieldType};
+use crate::vehicle_categories::VehicleCategory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CaseMode {
@@ -361,7 +362,7 @@ fn header_says(source: &Source, token: &str) -> bool {
 }
 
 /// The value to send and what the preview shows, or what is wrong with the text.
-fn convert(field: &Field, text: &str, source: &Source) -> Result<(Value, String), (String, String)> {
+fn convert(field: &Field, text: &str, source: &Source, categories: &[VehicleCategory]) -> Result<(Value, String), (String, String)> {
     let bad = |why: &str| Err((text.to_string(), why.to_string()));
     match field.kind {
         FieldType::Text | FieldType::Reference(_) => Ok((Value::from(text), text.to_string())),
@@ -401,13 +402,32 @@ fn convert(field: &Field, text: &str, source: &Source) -> Result<(Value, String)
                 }
             }
         }
+        FieldType::VehicleType => match category(categories, text) {
+            Some(found) => Ok((Value::from(found.key.as_str()), found.label.clone())),
+            None => {
+                let allowed: Vec<&str> = categories.iter().map(|category| category.label.as_str()).collect();
+                bad(&format!("Valeur invalide ({})", allowed.join(", ")))
+            }
+        },
     }
+}
+
+/// The category a file means: by its name as the shop writes it, then without regard to accents
+/// and punctuation, then by its key (what an export of the app holds).
+fn category<'a>(categories: &'a [VehicleCategory], text: &str) -> Option<&'a VehicleCategory> {
+    let lower = text.trim().to_lowercase();
+    let plain = normalise_header(text);
+    categories
+        .iter()
+        .find(|category| category.label.to_lowercase() == lower)
+        .or_else(|| categories.iter().find(|category| !plain.is_empty() && normalise_header(&category.label) == plain))
+        .or_else(|| categories.iter().find(|category| category.key == lower))
 }
 
 // ---- rows -------------------------------------------------------------------------------------
 
 /// One row: `cell_of(mapping)` gives the text of the file for a mapping read from a column.
-fn transform_row<'a>(mappings: &[Mapping], cell_of: impl Fn(usize) -> &'a str) -> RowResult {
+fn transform_row<'a>(mappings: &[Mapping], categories: &[VehicleCategory], cell_of: impl Fn(usize) -> &'a str) -> RowResult {
     let mut row = RowResult::default();
     for (index, mapping) in mappings.iter().enumerate() {
         let field = mapping.field;
@@ -433,7 +453,7 @@ fn transform_row<'a>(mappings: &[Mapping], cell_of: impl Fn(usize) -> &'a str) -
             }
             continue;
         }
-        match convert(field, &text, &mapping.source) {
+        match convert(field, &text, &mapping.source, categories) {
             Ok((value, display)) => {
                 row.payload.insert(field.key.to_string(), value);
                 row.cells.push(Cell { display, error: None });
@@ -448,8 +468,8 @@ fn transform_row<'a>(mappings: &[Mapping], cell_of: impl Fn(usize) -> &'a str) -
 }
 
 /// Every row of the file, through the mapping. `mappings` has one entry per field of the
-/// entity, in their order (as [`suggest_mappings`] builds it).
-pub fn transform(parsed: &ParsedCsv, mappings: &[Mapping]) -> Vec<RowResult> {
+/// entity, in their order (as [`suggest_mappings`] builds it). `categories` are the shop's.
+pub fn transform(parsed: &ParsedCsv, mappings: &[Mapping], categories: &[VehicleCategory]) -> Vec<RowResult> {
     // Where each mapping reads in a row, found once.
     let columns: Vec<Option<usize>> = mappings
         .iter()
@@ -461,7 +481,7 @@ pub fn transform(parsed: &ParsedCsv, mappings: &[Mapping]) -> Vec<RowResult> {
     parsed
         .rows
         .iter()
-        .map(|raw| transform_row(mappings, |index| columns[index].and_then(|column| raw.get(column)).map_or("", String::as_str)))
+        .map(|raw| transform_row(mappings, categories, |index| columns[index].and_then(|column| raw.get(column)).map_or("", String::as_str)))
         .collect()
 }
 
@@ -554,6 +574,7 @@ mod tests {
     use super::super::schema::entity;
     use super::super::{Disposition, RowOutcome};
     use super::*;
+    use crate::vehicle_categories::defaults;
 
     fn headers(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -574,7 +595,7 @@ mod tests {
             })
             .collect();
         let parsed = ParsedCsv { headers: headers(&[header]), rows: vec![vec![value.to_string()]], delimiter: ';' };
-        transform(&parsed, &mappings).remove(0)
+        transform(&parsed, &mappings, &defaults()).remove(0)
     }
 
     #[test]
@@ -638,6 +659,29 @@ mod tests {
     }
 
     #[test]
+    fn a_vehicle_type_is_one_of_the_shops_own_categories() {
+        let named = |key: &str, label: &str| VehicleCategory { key: key.into(), label: label.into(), icon: "bike".into(), used: 0 };
+        // « moto » was renamed, and a category added since.
+        let shop = [named("moto", "Deux-roues"), named("trottinette-electrique", "Trottinette électrique")];
+        let entity = entity("vehicles").unwrap();
+        let mappings = suggest_mappings(entity, &headers(&["Type"]));
+        let read = |value: &str| {
+            let parsed = ParsedCsv { headers: headers(&["Type"]), rows: vec![vec![value.to_string()]], delimiter: ';' };
+            transform(&parsed, &mappings, &shop).remove(0)
+        };
+        for (written, key) in [
+            ("Deux-roues", "moto"),
+            ("deux roues", "moto"),
+            ("moto", "moto"),
+            ("TROTTINETTE ÉLECTRIQUE", "trottinette-electrique"),
+            ("trottinette-electrique", "trottinette-electrique"),
+        ] {
+            assert_eq!(read(written).payload.get("vehicle_type"), Some(&json!(key)), "{written}");
+        }
+        assert!(read("Vélo").errors.contains(&"Type : Valeur invalide (Deux-roues, Trottinette électrique)".to_string()));
+    }
+
+    #[test]
     fn a_required_field_left_empty_is_an_error_and_an_optional_one_is_left_out() {
         let nameless = read("clients", "last_name", "Nom", "  ");
         assert!(nameless.has_error());
@@ -656,17 +700,17 @@ mod tests {
         mapping.source = Source::Constant;
         mapping.constant = "  jean-pierre d'ARC  ".into();
         mapping.case = CaseMode::Title;
-        assert_eq!(transform_row(&[mapping.clone()], |_| "").payload.get("last_name"), Some(&json!("Jean-Pierre D'arc")));
+        assert_eq!(transform_row(&[mapping.clone()], &[], |_| "").payload.get("last_name"), Some(&json!("Jean-Pierre D'arc")));
         mapping.case = CaseMode::Upper;
-        assert_eq!(transform_row(&[mapping.clone()], |_| "").payload.get("last_name"), Some(&json!("JEAN-PIERRE D'ARC")));
+        assert_eq!(transform_row(&[mapping.clone()], &[], |_| "").payload.get("last_name"), Some(&json!("JEAN-PIERRE D'ARC")));
 
         let mut notes = Mapping::new(clients.field("notes").unwrap());
         notes.source = Source::Column("Notes".into());
         notes.default_value = " à rappeler ".into();
-        assert_eq!(transform_row(&[notes.clone()], |_| " ").payload.get("notes"), Some(&json!("à rappeler")));
+        assert_eq!(transform_row(&[notes.clone()], &[], |_| " ").payload.get("notes"), Some(&json!("à rappeler")));
         notes.default_value.clear();
         notes.empty_to_null = false;
-        assert_eq!(transform_row(&[notes], |_| "").payload.get("notes"), Some(&json!("")));
+        assert_eq!(transform_row(&[notes], &[], |_| "").payload.get("notes"), Some(&json!("")));
     }
 
     #[test]
@@ -712,7 +756,7 @@ mod tests {
     fn rows_sharing_a_key_are_found_and_only_clean_rows_are_sent() {
         let parsed = parse("Nom;Email\nMartin;lea@example.fr\n;sans.nom@example.fr\nDubois;LEA@example.fr\nMoreau;\n").unwrap();
         let mappings = suggest_mappings(entity("clients").unwrap(), &parsed.headers);
-        let results = transform(&parsed, &mappings);
+        let results = transform(&parsed, &mappings, &defaults());
         assert_eq!(results.iter().filter(|r| r.has_error()).count(), 1);
         // The same address, whatever its capitals; a row without one shares nothing.
         assert_eq!(find_duplicate_rows(&results, "email").into_iter().collect::<Vec<_>>(), [0, 2]);
@@ -728,7 +772,7 @@ mod tests {
     fn the_error_report_names_the_line_what_was_wrong_and_the_row_as_it_was() {
         let parsed = parse("Nom;Email\nMartin;lea@example.fr\n;sans.nom@example.fr\nDubois;deja@example.fr\n").unwrap();
         let mappings = suggest_mappings(entity("clients").unwrap(), &parsed.headers);
-        let results = transform(&parsed, &mappings);
+        let results = transform(&parsed, &mappings, &defaults());
         let (_, index_map) = sendable(&results);
         // The service refused the second row sent: the third row of the file, on line 4.
         let outcome = ImportResult {
@@ -749,7 +793,7 @@ mod tests {
         // Before anything is sent, only the file's own errors are there.
         assert!(error_report(clients, &parsed, &results, None, &index_map).unwrap().ends_with("3;Nom : requis;;sans.nom@example.fr"));
         let clean = parse("Nom\nMartin\n").unwrap();
-        let clean_results = transform(&clean, &suggest_mappings(entity("clients").unwrap(), &clean.headers));
+        let clean_results = transform(&clean, &suggest_mappings(entity("clients").unwrap(), &clean.headers), &defaults());
         assert_eq!(error_report(clients, &clean, &clean_results, None, &[0]), None);
     }
 

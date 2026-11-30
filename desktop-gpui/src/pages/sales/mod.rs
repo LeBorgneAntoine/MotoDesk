@@ -641,7 +641,7 @@ impl SalesPage {
         let Some(id) = self.sale.as_ref().map(|sale| sale.id.clone()) else { return };
         let message = match self.profile.as_ref().and_then(ProfileCheck::blocker) {
             Some(missing) => format!(
-                "Votre profil d'entreprise est incomplet : {missing}. Complétez Réglages › Légal & fiscal, sinon la validation sera refusée."
+                "Votre profil d'entreprise est incomplet : {missing}. Complétez Paramètres › Légal & fiscal, sinon la validation sera refusée."
             ),
             None => "La validation attribue le numéro de facture, calcule les totaux et scelle le document dans le journal fiscal. Après cela il ne pourra plus être modifié ni supprimé : la seule correction possible sera un avoir.".to_string(),
         };

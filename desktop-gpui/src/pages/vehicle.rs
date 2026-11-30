@@ -103,7 +103,7 @@ fn unit_value(unit: OdometerUnit) -> &'static str {
 
 /// The list of categories, on the vehicle's own. A new vehicle takes the first; one whose
 /// category this PC does not know yet keeps it, shown by its key.
-fn type_select(current: Option<&str>, window: &mut Window, cx: &mut App) -> SelectModel {
+pub(crate) fn type_select(current: Option<&str>, window: &mut Window, cx: &mut App) -> SelectModel {
     let categories = vehicle_categories::all(cx);
     let mut options: Vec<SelectOption> =
         categories.iter().map(|category| SelectOption::new(category.key.clone(), category.label.clone())).collect();

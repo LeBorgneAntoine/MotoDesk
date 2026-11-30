@@ -36,7 +36,7 @@ Attestation et règles : [docs/conformite-fiscale/ISCA.md](../conformite-fiscale
 
 ## Nouveau PC (réinstall)
 
-1. Sur l'ancien poste, administrateur : Réglages › **Sauvegardes** › exporter
+1. Sur l'ancien poste, administrateur : Paramètres › **Sauvegardes** › exporter
    avec un mot de passe (≥ 10 caractères, à conserver hors de l'atelier : sans
    lui le fichier est illisible). Le fichier `.mgbak` est entièrement chiffré ;
    il contient SQLite, `archives/` et les secrets fiscaux / mesh.
@@ -44,7 +44,7 @@ Attestation et règles : [docs/conformite-fiscale/ISCA.md](../conformite-fiscale
    l'écran).
 3. Restaurer (confirmer), puis **Redémarrer maintenant**. Les données
    remplacées sont conservées à côté de la base (`local.db.before-restore-…`).
-4. Se connecter. La caisse est locale à la machine : réactiver Réglages ›
+4. Se connecter. La caisse est locale à la machine : réactiver Paramètres ›
    Caisse si ce PC encaisse.
 
 Sans sauvegarde : une réinstall vide ne ramène **pas** les archives fiscales ni les

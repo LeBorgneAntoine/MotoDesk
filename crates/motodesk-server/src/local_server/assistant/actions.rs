@@ -14,8 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tower::ServiceExt as _;
 
+use super::catalog::vehicle_type_words;
 use super::query::euros;
 use crate::local_server::local_auth::LOCAL_TOKEN_HEADER;
+use crate::local_server::routes::vehicle_categories::{self, Category};
 
 /// The service's own routes, called as the screens call them.
 #[derive(Clone)]
@@ -65,6 +67,8 @@ enum Kind {
     Date,
     Flag,
     Choice(&'static [(&'static str, &'static str)]),
+    /// One of the categories the shop sorts its vehicles into.
+    VehicleType,
 }
 
 struct Field {
@@ -94,10 +98,8 @@ const CLIENT: &[Field] = &[
     field("notes", "Notes", Kind::Text),
 ];
 
-const VEHICLE_TYPES: &[(&str, &str)] = &[("moto", "Moto"), ("bicycle", "Vélo"), ("electric", "Électrique")];
-
 const VEHICLE: &[Field] = &[
-    field("vehicle_type", "Type", Kind::Choice(VEHICLE_TYPES)),
+    field("vehicle_type", "Type", Kind::VehicleType),
     field("make", "Marque", Kind::Text),
     field("model", "Modèle", Kind::Text),
     field("year", "Année", Kind::Whole),
@@ -248,7 +250,7 @@ fn decimal_text(value: f64) -> String {
 }
 
 /// A stored value as the person reads it.
-fn shown(value: &Value, kind: Kind) -> String {
+fn shown(value: &Value, kind: Kind, shop: &[Category]) -> String {
     match (kind, value) {
         (_, Value::Null) => "—".to_string(),
         (_, Value::String(text)) if text.is_empty() => "—".to_string(),
@@ -264,13 +266,16 @@ fn shown(value: &Value, kind: Kind) -> String {
         (Kind::Choice(words), Value::String(word)) => {
             words.iter().find(|(known, _)| known == word).map_or(word.clone(), |(_, shown)| shown.to_string())
         }
+        (Kind::VehicleType, Value::String(key)) => {
+            shop.iter().find(|category| &category.key == key).map_or(key.clone(), |category| category.label.clone())
+        }
         (_, Value::String(text)) => text.clone(),
         (_, value) => value.to_string(),
     }
 }
 
 /// What the model gave, as the route takes it. An empty text empties the field.
-fn sent(value: &Value, field: &Field) -> Result<Value, String> {
+fn sent(value: &Value, field: &Field, shop: &[Category]) -> Result<Value, String> {
     let wrong = || format!("Valeur inattendue pour « {} » : {value}.", field.name);
     if value.is_null() || value.as_str() == Some("") {
         return Ok(Value::Null);
@@ -302,27 +307,33 @@ fn sent(value: &Value, field: &Field) -> Result<Value, String> {
             }
             json!(word)
         }
+        Kind::VehicleType => {
+            let word = value.as_str().ok_or_else(wrong)?;
+            let category = vehicle_categories::find(shop, word)
+                .ok_or_else(|| format!("« {} » vaut {}.", field.name, vehicle_type_words(shop)))?;
+            json!(category.key)
+        }
     })
 }
 
 /// The values given, checked against the fields the action takes.
-fn given<'a>(fields: &Map<String, Value>, allowed: &'a [Field]) -> Result<Vec<(&'a Field, Value)>, String> {
+fn given<'a>(fields: &Map<String, Value>, allowed: &'a [Field], shop: &[Category]) -> Result<Vec<(&'a Field, Value)>, String> {
     if let Some(unknown) = fields.keys().find(|key| !allowed.iter().any(|f| f.name == key.as_str())) {
         let names: Vec<&str> = allowed.iter().map(|f| f.name).collect();
         return Err(format!("Champ inconnu « {unknown} » ; champs : {}.", names.join(", ")));
     }
     allowed
         .iter()
-        .filter_map(|field| fields.get(field.name).map(|value| sent(value, field).map(|value| (field, value))))
+        .filter_map(|field| fields.get(field.name).map(|value| sent(value, field, shop).map(|value| (field, value))))
         .collect()
 }
 
-fn created(values: &[(&Field, Value)]) -> (Map<String, Value>, Vec<Change>) {
+fn created(values: &[(&Field, Value)], shop: &[Category]) -> (Map<String, Value>, Vec<Change>) {
     let mut body = Map::new();
     let mut changes = Vec::new();
     for (field, value) in values.iter().filter(|(_, value)| !value.is_null()) {
         body.insert(field.key.to_string(), value.clone());
-        changes.push(Change { label: field.label.to_string(), before: None, after: shown(value, field.kind) });
+        changes.push(Change { label: field.label.to_string(), before: None, after: shown(value, field.kind, shop) });
     }
     (body, changes)
 }
@@ -352,11 +363,11 @@ fn whole(current: &Value, kept: &[String]) -> Map<String, Value> {
 /// hold now.
 type Differences = (Map<String, Value>, Vec<Change>, Map<String, Value>);
 
-fn differences(current: &Value, values: &[(&Field, Value)]) -> Result<Differences, String> {
+fn differences(current: &Value, values: &[(&Field, Value)], shop: &[Category]) -> Result<Differences, String> {
     let (mut body, mut changes, mut before) = (Map::new(), Vec::new(), Map::new());
     for (field, value) in values {
         let was = current.get(field.key).cloned().unwrap_or(Value::Null);
-        let (old, new) = (shown(&was, field.kind), shown(value, field.kind));
+        let (old, new) = (shown(&was, field.kind, shop), shown(value, field.kind, shop));
         if old == new {
             continue;
         }
@@ -391,10 +402,12 @@ fn text_of<'a>(body: &'a Map<String, Value>, key: &str) -> &'a str {
 
 /// Read what must be read and say what the action would change. Nothing is written.
 pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
+    let shop: Vec<Category> = serde_json::from_value(api.read("/api/vehicle-categories").await?).map_err(|e| e.to_string())?;
+    let shop = shop.as_slice();
     let mut kept: &[&str] = &[];
     let (title, changes, method, path, body, unchanged, record) = match asked.action.as_str() {
         "create_client" => {
-            let (body, changes) = created(&given(&asked.fields, CLIENT)?);
+            let (body, changes) = created(&given(&asked.fields, CLIENT, shop)?, shop);
             present(&body, &[("last_name", "le nom (last_name)")])?;
             let name = format!("{} {}", text_of(&body, "last_name"), text_of(&body, "first_name")).trim().to_string();
             (format!("Créer le client {name}"), changes, "POST", "/api/clients".to_string(), body, None, record("client", "", name))
@@ -402,14 +415,14 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
         "update_client" => {
             let target = required(&asked.target, "le client (target)")?;
             let path = format!("/api/clients/{}", target.id);
-            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, CLIENT)?)?;
+            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, CLIENT, shop)?, shop)?;
             kept = CLIENT_KEPT;
             let check = Some((path.clone(), before));
             (format!("Modifier le client {}", target.label), changes, "PATCH", path, body, check, record("client", &target.id, &*target.label))
         }
         "create_vehicle" => {
             let owner = required(&asked.client, "le client (client)")?;
-            let (body, changes) = created(&given(&asked.fields, VEHICLE)?);
+            let (body, changes) = created(&given(&asked.fields, VEHICLE, shop)?, shop);
             present(&body, &[("make", "la marque (make)"), ("model", "le modèle (model)")])?;
             let name = format!("{} {}", text_of(&body, "make"), text_of(&body, "model"));
             let path = format!("/api/clients/{}/vehicles", owner.id);
@@ -418,13 +431,13 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
         "update_vehicle" => {
             let target = required(&asked.target, "le véhicule (target)")?;
             let path = format!("/api/vehicles/{}", target.id);
-            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, VEHICLE)?)?;
+            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, VEHICLE, shop)?, shop)?;
             kept = VEHICLE_KEPT;
             let check = Some((path.clone(), before));
             (format!("Modifier le véhicule {}", target.label), changes, "PATCH", path, body, check, record("vehicle", &target.id, &*target.label))
         }
         "create_product" => {
-            let (mut body, changes) = created(&given(&asked.fields, PRODUCT)?);
+            let (mut body, changes) = created(&given(&asked.fields, PRODUCT, shop)?, shop);
             present(&body, &[("name", "le nom (name)")])?;
             body.entry("unit").or_insert(json!("piece"));
             let name = text_of(&body, "name").to_string();
@@ -433,7 +446,7 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
         "update_product" => {
             let target = required(&asked.target, "l'article (target)")?;
             let path = format!("/api/products/{}", target.id);
-            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, PRODUCT)?)?;
+            let (body, changes, before) = differences(&api.read(&path).await?, &given(&asked.fields, PRODUCT, shop)?, shop)?;
             kept = PRODUCT_KEPT;
             let check = Some((path.clone(), before));
             (format!("Modifier l'article {}", target.label), changes, "PATCH", path, body, check, record("product", &target.id, &*target.label))
@@ -446,7 +459,7 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
                 named("unit_cost", "unit_cost_ht_cents", "Coût unitaire HT", Kind::Money),
                 field("reason", "Motif", Kind::Text),
             ];
-            let (mut body, mut changes) = created(&given(&asked.fields, &fields)?);
+            let (mut body, mut changes) = created(&given(&asked.fields, &fields, shop)?, shop);
             present(&body, &[("quantity", "la quantité (quantity)")])?;
             let quantity = body.remove("quantity").and_then(|q| q.as_f64()).unwrap_or_default();
             let milli = (quantity * 1000.0).round() as i64;
@@ -468,7 +481,7 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
         }
         "create_order" => {
             let owner = required(&asked.client, "le client (client)")?;
-            let (mut body, mut changes) = created(&given(&asked.fields, ORDER)?);
+            let (mut body, mut changes) = created(&given(&asked.fields, ORDER, shop)?, shop);
             present(&body, &[("label", "l'intitulé (label)")])?;
             body.insert("client_id".into(), json!(owner.id));
             if let Some(vehicle) = &asked.vehicle {
@@ -487,13 +500,13 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
                 return Err("Cet ordre est facturé : il ne se modifie plus.".into());
             }
             // The order's route changes only what it is sent.
-            let (body, changes, before) = differences(&current, &given(&asked.fields, ORDER)?)?;
+            let (body, changes, before) = differences(&current, &given(&asked.fields, ORDER, shop)?, shop)?;
             let check = Some((path.clone(), before));
             (format!("Modifier l'ordre {}", target.label), changes, "PATCH", path, body, check, record("order", &target.id, &*target.label))
         }
         "create_quote" => {
             let owner = required(&asked.client, "le client (client)")?;
-            let (body, changes) = quote(api, &asked, owner).await?;
+            let (body, changes) = quote(api, &asked, owner, shop).await?;
             (format!("Nouveau devis pour {}", owner.label), changes, "POST", "/api/sales".to_string(), body, None, record("sale", "", "Devis"))
         }
         other => return Err(format!("Action inconnue : {other}.")),
@@ -515,8 +528,8 @@ pub async fn propose(api: &Api, asked: Asked) -> Result<Proposal, String> {
 }
 
 /// A draft quote: it gets its number only when someone issues it on the sales screen.
-async fn quote(api: &Api, asked: &Asked, owner: &Target) -> Result<(Map<String, Value>, Vec<Change>), String> {
-    let (mut body, mut changes) = created(&given(&asked.fields, &[field("notes", "Notes", Kind::Text)])?);
+async fn quote(api: &Api, asked: &Asked, owner: &Target, shop: &[Category]) -> Result<(Map<String, Value>, Vec<Change>), String> {
+    let (mut body, mut changes) = created(&given(&asked.fields, &[field("notes", "Notes", Kind::Text)], shop)?, shop);
     if asked.lines.is_empty() || asked.lines.len() > 40 {
         return Err("Un devis proposé compte de 1 à 40 lignes (lines).".into());
     }
@@ -607,13 +620,13 @@ pub async fn apply(api: &Api, request: &Planned) -> Result<Record, String> {
 }
 
 /// How the model is told of the actions.
-pub fn describe() -> &'static str {
-    "Propose une création ou une modification. Rien n'est écrit : la personne voit ce qui changerait et confirme elle-même sur le canevas ; n'annonce jamais que c'est fait.\n\
+pub fn describe(shop: &[Category]) -> String {
+    let text = "Propose une création ou une modification. Rien n'est écrit : la personne voit ce qui changerait et confirme elle-même sur le canevas ; n'annonce jamais que c'est fait.\n\
 Les références (target, client, vehicle, product d'une ligne) désignent une fiche lue avec query : {source: \"q1\", row: 0}, ou [client 3].\n\
 Actions et champs (montants en euros, TVA en %, dates AAAA-MM-JJ) :\n\
 - create_client {fields: last_name*, first_name, phone, email, address, notes}\n\
 - update_client {target, fields: les mêmes}\n\
-- create_vehicle {client, fields: make*, model*, vehicle_type (moto|bicycle|electric), year, plate_number, vin_or_serial, odometer_value, notes}\n\
+- create_vehicle {client, fields: make*, model*, vehicle_type (VEHICLE_TYPES), year, plate_number, vin_or_serial, odometer_value, notes}\n\
 - update_vehicle {target, fields: les mêmes}\n\
 - create_product {fields: name*, sku, brand, unit (piece|liter|meter|kg|hour|service), is_service, selling_price (TTC), purchase_price (HT), vat_rate, low_stock_threshold, is_active}\n\
 - update_product {target, fields: les mêmes}\n\
@@ -621,5 +634,6 @@ Actions et champs (montants en euros, TVA en %, dates AAAA-MM-JJ) :\n\
 - create_order {client, vehicle?, fields: label*, status (pending|in_progress|ready), promised_at, mileage, planned_hours, notes}\n\
 - update_order {target, fields: les mêmes}\n\
 - create_quote {client, vehicle?, fields: notes, lines: [{product?, label?, quantity?, unit_price_ttc?, vat_rate?}]}\n\
-Valider une facture, encaisser, annuler un paiement ou faire un avoir ne se propose pas : montre la fiche et dis de le faire à l'écran Ventes. Supprimer, clôturer, les réglages et les comptes ne sont pas disponibles."
+Valider une facture, encaisser, annuler un paiement ou faire un avoir ne se propose pas : montre la fiche et dis de le faire à l'écran Ventes. Supprimer, clôturer, les paramètres et les comptes ne sont pas disponibles.";
+    text.replace("VEHICLE_TYPES", &vehicle_type_words(shop))
 }

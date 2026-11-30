@@ -754,7 +754,7 @@ pub fn spawn_auto(state: SharedState) {
                         AUTO_FAILED,
                         crate::notify::Level::Warning,
                         "Sauvegarde automatique échouée",
-                        "La sauvegarde automatique n'a pas pu être écrite. Faites une sauvegarde depuis Réglages › Sauvegardes ; les journaux de l'application en disent plus.",
+                        "La sauvegarde automatique n'a pas pu être écrite. Faites une sauvegarde depuis Paramètres › Sauvegardes ; les journaux de l'application en disent plus.",
                     );
                 }
             }
@@ -784,7 +784,7 @@ async fn maybe_auto_backup(state: &SharedState) -> LocalResult<()> {
     // it from the device id, which sat in the clear inside the same file, and
     // gave the owner nothing to type when restoring.
     let Some(password) = crate::local_server::secrets::load_backup_password().ok().flatten() else {
-        tracing::info!("automatic backup waiting for a backup password (Réglages > Sauvegardes)");
+        tracing::info!("automatic backup waiting for a backup password (Paramètres > Sauvegardes)");
         return Ok(());
     };
     let file = write_backup(state, &password, "auto").await?;
