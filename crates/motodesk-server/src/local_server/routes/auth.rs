@@ -102,13 +102,13 @@ async fn cache_session(state: &SharedState, bundle: &serde_json::Value) -> Local
         return Ok(());
     }
     // Tokens belong in the OS keychain. When it cannot keep them (no usable
-    // credential store) they are kept in the local database instead: losing
+    // credential store) they are kept in the local database instead, sealed: losing
     // them silently would switch cloud sync and bootstrap off without a word.
     let tokens_json = match crate::local_server::secrets::store_tokens(&bundle.to_string()) {
         Ok(()) => "{}".to_string(),
         Err(e) => {
             tracing::warn!(error = %e, "OS keychain unavailable; keeping the cloud session in the local database");
-            bundle.to_string()
+            crate::local_server::secrets::for_the_database(&bundle.to_string())
         }
     };
     sqlx::query(
