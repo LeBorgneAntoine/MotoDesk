@@ -4554,6 +4554,7 @@ dependencies = [
  "image",
  "minisign",
  "minisign-verify",
+ "motodesk-core",
  "motodesk-fiscal",
  "motodesk-server",
  "reqwest",
@@ -4573,11 +4574,13 @@ dependencies = [
 name = "motodesk-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

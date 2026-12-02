@@ -193,6 +193,29 @@ pub fn access_token_from_json(json: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// The cloud session as the database keeps it when the keychain cannot: sealed for the
+/// Windows account, since the database is a file anyone at the disk can read. `{}`, which holds
+/// nothing, when it cannot be sealed.
+pub fn for_the_database(bundle: &str) -> String {
+    match motodesk_core::seal::seal(bundle) {
+        Some(sealed) => serde_json::json!({ "sealed": sealed }).to_string(),
+        None => {
+            tracing::warn!("the system could not seal the cloud session: it is not kept");
+            "{}".to_string()
+        }
+    }
+}
+
+/// The access token of what the database holds: a sealed session, or one an earlier version
+/// wrote as it is, which the next sign-in or start replaces.
+fn access_token_from_database(held: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(held).ok()?;
+    match value.get("sealed").and_then(|sealed| sealed.as_str()) {
+        Some(sealed) => access_token_from_json(&motodesk_core::seal::open(sealed)?),
+        None => access_token_from_json(held),
+    }
+}
+
 /// Cloud access token: keychain first, then the (usually empty) SQLite cache.
 ///
 /// Login stores tokens in the OS keychain and clears `cached_session.tokens_json`
@@ -217,7 +240,7 @@ pub async fn session_access_token(db: &SqlitePool) -> anyhow::Result<Option<Stri
         sqlx::query_as("SELECT tokens_json FROM cached_session WHERE id = 1")
             .fetch_optional(db)
             .await?;
-    Ok(row.and_then(|(json,)| access_token_from_json(&json)))
+    Ok(row.and_then(|(held,)| access_token_from_database(&held)))
 }
 
 pub fn clear_tokens() -> anyhow::Result<()> {
@@ -589,6 +612,20 @@ mod tests {
         assert_eq!(access_token_from_json("{}"), None);
         assert_eq!(access_token_from_json("{\"tokens_json\":{}}"), None);
         assert_eq!(access_token_from_json(""), None);
+    }
+
+    /// Without a keychain the session goes to the database, where it must not be readable.
+    #[test]
+    fn the_session_the_database_keeps_is_sealed_and_still_gives_its_token() {
+        let bundle = r#"{"access_token":"jeton-d-acces","refresh_token":"jeton-de-renouvellement"}"#;
+        let held = for_the_database(bundle);
+        if cfg!(windows) {
+            assert!(!held.contains("jeton"), "{held}");
+        }
+        assert_eq!(access_token_from_database(&held).as_deref(), Some("jeton-d-acces"));
+        assert_eq!(access_token_from_database(bundle).as_deref(), Some("jeton-d-acces"), "as an earlier version wrote it");
+        assert_eq!(access_token_from_database(r#"{"sealed":"dpapi:AAAA"}"#), None);
+        assert_eq!(access_token_from_database("{}"), None);
     }
 
     /// A platform without a real credential backend must be reported as such,

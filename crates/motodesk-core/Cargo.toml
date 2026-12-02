@@ -10,3 +10,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+# Sealing for the Windows account (DPAPI).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
