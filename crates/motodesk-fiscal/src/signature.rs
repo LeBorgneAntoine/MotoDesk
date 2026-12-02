@@ -9,6 +9,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 
 use crate::chain::FiscalEntry;
 use crate::error::FiscalError;
@@ -23,7 +24,9 @@ pub struct PublicKey(VerifyingKey);
 impl SecretKey {
     /// Create a fresh key. Called once, the first time a register is opened.
     pub fn generate() -> Self {
-        Self(SigningKey::generate(&mut OsRng))
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        Self(SigningKey::from_bytes(&seed))
     }
 
     pub fn from_hex(hex_str: &str) -> Result<Self, FiscalError> {
@@ -143,6 +146,22 @@ mod tests {
         let pubkey = PublicKey::from_hex(&key.public().to_hex()).unwrap();
         let entries = signed_chain(1, &key);
         assert!(pubkey.verify_entry(&entries[0]).is_ok());
+    }
+
+    /// A register's key and signatures are kept for years: whatever signs them next must read
+    /// the same key and write the same bytes. The key is the first one of RFC 8032, §7.1.
+    #[test]
+    fn a_stored_key_still_signs_what_it_signed_before() {
+        let key = SecretKey::from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+        assert_eq!(key.public().to_hex(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let mut entry = signed_chain(1, &key).remove(0);
+        let kept = concat!(
+            "190e8210a95afd40a730fbf6db58007c3e1fc161276ed100a8e318155974b621",
+            "980f9372261064ea464d64a0b7af5cdfa87b31373a52572de99ec712cee0b000"
+        );
+        assert_eq!(entry.signature, kept);
+        entry.signature = kept.into();
+        key.public().verify_entry(&entry).unwrap();
     }
 
     #[test]
