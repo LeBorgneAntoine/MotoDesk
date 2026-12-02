@@ -43,6 +43,11 @@ fn card_detail(order: &WorkshopOrder) -> String {
         .join(" · ")
 }
 
+/// Everything a card draws from its order: a card whose answer changes is measured again.
+fn card_shows(order: &WorkshopOrder) -> (&str, Option<&str>, String, &'static str, bool) {
+    (&order.id, order.label.as_deref(), card_detail(order), order.status.label(), order.sale_id.is_some())
+}
+
 /// The technicians whose name or email holds what was typed.
 fn matching<'a>(employees: &'a [Employee], query: &str) -> impl Iterator<Item = &'a Employee> {
     let query = query.trim().to_lowercase();
@@ -63,6 +68,8 @@ struct NewOrderDraft {
 
 pub struct AtelierPage {
     orders: Vec<WorkshopOrder>,
+    /// One list per step: only the cards in view are built, however many orders there are.
+    columns: [CardListModel; Step::ALL.len()],
     loading: bool,
     error: Option<SharedString>,
 
@@ -100,6 +107,7 @@ impl AtelierPage {
 
         let mut page = Self {
             orders: Vec::new(),
+            columns: Step::ALL.map(|_| CardListModel::new()),
             loading: true,
             error: None,
             products: Rc::new(Vec::new()),
@@ -657,14 +665,16 @@ impl AtelierPage {
         }
 
         let columns = Step::ALL.into_iter().enumerate().map(|(position, step)| {
-            let cards: Vec<Div> = self
-                .orders
-                .iter()
-                .enumerate()
-                .filter(|(_, order)| order.status == step)
-                .map(|(index, order)| self.card(index, order, cx))
-                .collect();
-            let count = cards.len();
+            let held: Rc<Vec<usize>> =
+                Rc::new(self.orders.iter().enumerate().filter(|(_, order)| order.status == step).map(|(index, _)| index).collect());
+            let count = held.len();
+            let list = &self.columns[position];
+            list.set(held.iter().map(|&index| card_shows(&self.orders[index])));
+            let cards = list.list(cx.processor(move |this: &mut Self, row: usize, _, cx| {
+                let order = held.get(row).and_then(|&index| Some((index, this.orders.get(index)?)));
+                let card = order.map(|(index, order)| this.card(index, order, cx));
+                div().w_full().px(m.space_2).pb(m.space_2).children(card).into_any_element()
+            }));
             col()
                 .flex_1()
                 .min_w(px(180.))
@@ -685,10 +695,10 @@ impl AtelierPage {
                         .child(step.label())
                         .child(Tag::new(count.to_string()).status(Status::Muted)),
                 )
-                .child(div().id(("board-column", position)).flex_1().min_h_0().overflow_y_scroll().child(if count == 0 {
-                    div().m(m.space_3).fs(m.fs_sm).text_color(c.text_muted).child("Aucun ordre")
+                .child(div().flex_1().min_h_0().child(if count == 0 {
+                    div().m(m.space_3).fs(m.fs_sm).text_color(c.text_muted).child("Aucun ordre").into_any_element()
                 } else {
-                    col().p(m.space_2).gap(m.space_2).children(cards)
+                    cards.size_full().pt(m.space_2).into_any_element()
                 }))
         });
         row().size_full().items_stretch().gap(m.space_3).p(m.space_4).children(columns).into_any_element()

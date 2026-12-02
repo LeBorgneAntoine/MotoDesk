@@ -32,6 +32,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Atelier : le tableau reste fluide avec des centaines d’ordres de réparation. Seules les cartes à l’écran sont dessinées.
 - Catégories de véhicules : l’import CSV et l’assistant connaissent les catégories de l’atelier, et plus seulement Moto, Vélo et Électrique. Un véhicule repris à la vente d’un autre se range dans la catégorie choisie au lieu de « Moto », et un véhicule sans type prend la première catégorie.
 - Les messages nomment l’écran « Paramètres », comme le menu (et non plus « Réglages »).
 - Ventes et règlements entre postes : une facture, un ticket, un règlement ou un avoir est enregistré avec son annonce aux autres postes, ou pas du tout. Auparavant, un arrêt ou un disque plein juste après l’enregistrement les gardait sur ce seul poste, avec le stock, l’ordre de réparation et le véhicule vendu. Une facture réglée sur un poste s’affiche aussi « Payée » sur les autres.
