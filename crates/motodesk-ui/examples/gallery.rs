@@ -24,6 +24,7 @@ struct Gallery {
     buyer: ComboModel,
     panels: Entity<PanelStack>,
     panel_note: TextModel,
+    cards: CardListModel,
     tab: SharedString,
     checked: bool,
     switched: bool,
@@ -111,6 +112,7 @@ impl Gallery {
             buyer,
             panels,
             panel_note: TextModel::builder().placeholder("Téléphone").build(window, cx),
+            cards: CardListModel::new(),
             tab: "details".into(),
             checked: true,
             switched: false,
@@ -701,6 +703,23 @@ impl Gallery {
         )
     }
 
+    fn card_list(&mut self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.ui().clone();
+        let (c, m) = (theme.colors, theme.m);
+        self.cards.set(0..ROWS);
+        let cards = self.cards.list(move |row, _, _| {
+            let (first, last) = person(row);
+            let card = ListRow::new(("demo-card", row), format!("{last} {first}")).icon(IconName::Wrench);
+            // Every other card is higher: a list of cards needs no common height.
+            let card = if row % 2 == 0 { card.meta("Yamaha MT-07 · 01/12/2026") } else { card };
+            div().w_full().px(m.space_2).pb(m.space_2).child(div().border_1().border_color(c.border).child(card)).into_any_element()
+        });
+        col()
+            .gap(m.space_3)
+            .child(Heading::new("CardList (200 cartes, seules celles à l'écran sont dessinées)").caps())
+            .child(div().h(px(260.)).w(px(320.)).bg(c.bg_surface).border_1().border_color(c.border).child(cards.size_full().pt(m.space_2)))
+    }
+
     fn overlays(&mut self, cx: &mut Context<Self>) -> Div {
         let m = cx.ui().m;
         let (panels, to_open) = (self.panels.clone(), self.panels.clone());
@@ -799,7 +818,7 @@ impl Render for Gallery {
 
         let body = match self.section.as_ref() {
             "content" => self.content(cx),
-            "table" => col().gap(m.space_7).child(self.table(cx)).child(self.overlays(cx)),
+            "table" => col().gap(m.space_7).child(self.table(cx)).child(self.card_list(cx)).child(self.overlays(cx)),
             _ => self.controls(cx),
         };
         let layers: Vec<PanelLayer> = self.panels.read(cx).layers().to_vec();
