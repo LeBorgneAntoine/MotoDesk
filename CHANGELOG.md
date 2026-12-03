@@ -32,6 +32,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Une coupure de courant ou un plantage de Windows ne fait plus perdre les dernières opérations enregistrées, comme un ticket déjà payé : chacune est écrite sur le disque avant d’être confirmée. En contrepartie, un gros import CSV est plus long.
 - Connexion en ligne : les jetons de session ne sont plus écrits en clair sur le disque (fichier de session, et base locale quand le trousseau Windows ne peut pas les garder). Ils sont chiffrés pour votre compte Windows. Une session déjà ouverte le reste.
 - Atelier : le tableau reste fluide avec des centaines d’ordres de réparation. Seules les cartes à l’écran sont dessinées.
 - Catégories de véhicules : l’import CSV et l’assistant connaissent les catégories de l’atelier, et plus seulement Moto, Vélo et Électrique. Un véhicule repris à la vente d’un autre se range dans la catégorie choisie au lieu de « Moto », et un véhicule sans type prend la première catégorie.

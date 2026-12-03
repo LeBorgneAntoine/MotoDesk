@@ -8,15 +8,19 @@ use sqlx::{ConnectOptions, SqlitePool};
 
 /// Open the local SQLite store with professional-grade PRAGMAs.
 ///
-/// We enable WAL, NORMAL synchronous, foreign keys, and a generous busy timeout so
+/// We enable WAL, FULL synchronous, foreign keys, and a generous busy timeout so
 /// the embedded API can absorb concurrent UI writes + sync engine reads without
 /// "database is locked" errors. The cache and mmap hints keep daily-use queries
 /// resident in memory for sub-millisecond reads.
+///
+/// FULL: a save is on the disk before it is answered. With NORMAL the database stays sound
+/// through a power cut but loses its latest saves, such as a ticket already paid and printed,
+/// whose number the till would then give again. It costs a few milliseconds a save.
 pub async fn init_pool(path: &Path) -> anyhow::Result<SqlitePool> {
     let mut opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
         .pragma("temp_store", "MEMORY")
@@ -649,6 +653,25 @@ mod migration_tests {
             healthy(&pool).await;
             pool.close().await;
         }
+    }
+
+    /// What a till answered as saved must survive the power going: every connection of the
+    /// pool, not only the first, writes to the disk before a save returns.
+    #[tokio::test]
+    async fn every_connection_puts_a_save_on_the_disk_before_answering() {
+        let dir = scratch();
+        let pool = init_pool(&dir.join("local.db")).await.unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            let mut connection = pool.acquire().await.unwrap();
+            let (journal,): (String,) = sqlx::query_as("PRAGMA journal_mode").fetch_one(&mut *connection).await.unwrap();
+            let (synchronous,): (i64,) = sqlx::query_as("PRAGMA synchronous").fetch_one(&mut *connection).await.unwrap();
+            assert_eq!((journal.as_str(), synchronous), ("wal", 2), "2 is FULL");
+            held.push(connection);
+        }
+        drop(held);
+        pool.close().await;
     }
 
     #[tokio::test]
