@@ -27,6 +27,7 @@ use crate::local_server::local_accounts::{self, Account};
 use crate::local_server::mesh::{self, PeerInfo};
 use crate::local_server::mesh::transport::{self, Kind};
 use crate::local_server::state::SharedState;
+use crate::local_server::supervised::{self, Task};
 use crate::local_server::{network_devices, recovery_key};
 use crate::local_server::sync_log::{self, Gaps};
 
@@ -223,15 +224,18 @@ pub fn request(state: &SharedState) {
 }
 
 pub fn start(state: SharedState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = state.catchup_signal.notified() => {}
-            }
-            catch_up_all(&state).await;
+    let task = Task { key: "task.catchup", title: "L'échange avec les autres postes a rencontré une erreur" };
+    supervised::spawn(task, move || keep_up(state.clone()));
+}
+
+async fn keep_up(state: SharedState) {
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = state.catchup_signal.notified() => {}
         }
-    });
+        catch_up_all(&state).await;
+    }
 }

@@ -832,28 +832,31 @@ async fn store_secrets(
 // ----------------------------------------------------------------- auto -----
 
 pub fn spawn_auto(state: SharedState) {
-    tokio::spawn(async move {
-        // The first look comes soon after start, not an hour later: the app is
-        // often opened for a shift and closed again.
-        tokio::time::sleep(Duration::from_secs(120)).await;
-        loop {
-            match maybe_auto_backup(&state).await {
-                Ok(()) => crate::notify::retract(AUTO_FAILED),
-                Err(e) => {
-                    tracing::warn!(error = %e, "automatic backup skipped");
-                    // Nobody is waiting for this task: without a word, a shop would go on believing
-                    // it is protected.
-                    crate::notify::post(
-                        AUTO_FAILED,
-                        crate::notify::Level::Warning,
-                        "Sauvegarde automatique échouée",
-                        "La sauvegarde automatique n'a pas pu être écrite. Faites une sauvegarde depuis Paramètres › Sauvegardes ; les journaux de l'application en disent plus.",
-                    );
-                }
+    let task = crate::local_server::supervised::Task { key: "task.backup", title: "La sauvegarde automatique a rencontré une erreur" };
+    crate::local_server::supervised::spawn(task, move || auto(state.clone()));
+}
+
+async fn auto(state: SharedState) {
+    // The first look comes soon after start, not an hour later: the app is
+    // often opened for a shift and closed again.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    loop {
+        match maybe_auto_backup(&state).await {
+            Ok(()) => crate::notify::retract(AUTO_FAILED),
+            Err(e) => {
+                tracing::warn!(error = %e, "automatic backup skipped");
+                // Nobody is waiting for this task: without a word, a shop would go on believing
+                // it is protected.
+                crate::notify::post(
+                    AUTO_FAILED,
+                    crate::notify::Level::Warning,
+                    "Sauvegarde automatique échouée",
+                    "La sauvegarde automatique n'a pas pu être écrite. Faites une sauvegarde depuis Paramètres › Sauvegardes ; les journaux de l'application en disent plus.",
+                );
             }
-            tokio::time::sleep(Duration::from_secs(3600)).await;
         }
-    });
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 async fn maybe_auto_backup(state: &SharedState) -> LocalResult<()> {

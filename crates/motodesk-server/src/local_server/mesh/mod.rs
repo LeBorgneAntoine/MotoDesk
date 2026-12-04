@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::state::SharedState;
+use crate::local_server::supervised::{self, Task};
 use crate::local_server::MESH_API_PORT;
 
 const SERVICE_TYPE: &str = "_motodesk._tcp.local.";
@@ -189,27 +190,32 @@ async fn run_discovery(state: SharedState, port: u16) -> anyhow::Result<()> {
     // and re-advertise whenever the company changes (login/logout).
     advertise(daemon, &state, device_id, port).await;
 
+    let task = Task { key: "task.discovery", title: "La recherche des autres postes a rencontré une erreur" };
     let adv_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            adv_state.mesh_reload.notified().await;
-            advertise(daemon, &adv_state, device_id, port).await;
+    supervised::spawn(task, move || {
+        let state = adv_state.clone();
+        async move {
+            loop {
+                state.mesh_reload.notified().await;
+                advertise(daemon, &state, device_id, port).await;
+            }
         }
     });
 
     // Browse loop: react to every event variant.
     let browse_state = state.clone();
-    tokio::spawn(async move {
-        if let Err(e) = browse_loop(browse_state, daemon, device_id).await {
-            tracing::warn!(error = %e, "mdns browse loop exited");
+    supervised::spawn(task, move || {
+        let state = browse_state.clone();
+        async move {
+            if let Err(e) = browse_loop(state, daemon, device_id).await {
+                tracing::warn!(error = %e, "mdns browse loop exited");
+            }
         }
     });
 
     // Static-peer reload + TTL prune loop.
     let prune_state = state.clone();
-    tokio::spawn(async move {
-        prune_loop(prune_state).await;
-    });
+    supervised::spawn(task, move || prune_loop(prune_state.clone()));
 
     Ok(())
 }

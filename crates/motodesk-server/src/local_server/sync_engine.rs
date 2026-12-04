@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::local_server::mesh;
 use crate::local_server::state::SharedState;
+use crate::local_server::supervised::{self, Task};
 use crate::local_server::sync_log;
 
 /// How long to wait after a local write before flushing (coalesces bursts).
@@ -39,9 +40,8 @@ const MAX_BATCHES_PER_DRAIN: usize = 100;
 const BACKOFF_LADDER_SECS: &[u64] = &[1, 2, 4, 8, 30, 60, 300];
 
 pub fn spawn(state: SharedState) {
-    tokio::spawn(async move {
-        run(state).await;
-    });
+    let task = Task { key: "task.sync", title: "La synchronisation a rencontré une erreur" };
+    supervised::spawn(task, move || run(state.clone()));
 }
 
 async fn run(state: SharedState) {

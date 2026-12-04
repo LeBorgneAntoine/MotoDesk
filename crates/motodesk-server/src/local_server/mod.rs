@@ -22,6 +22,7 @@ pub mod routes;
 pub mod secrets;
 pub mod shared_folder;
 pub mod state;
+pub mod supervised;
 pub mod sync_engine;
 pub mod sync_log;
 pub mod validate;
