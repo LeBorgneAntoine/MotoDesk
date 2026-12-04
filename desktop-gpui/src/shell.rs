@@ -7,6 +7,7 @@ use chrono::Datelike as _;
 use motodesk_client::backup::{self, Reminder};
 use motodesk_client::fiscal::{self, ProfileCheck};
 use motodesk_client::network::{self, MeshStatus};
+use motodesk_client::network_accounts;
 use motodesk_client::recovery;
 use motodesk_client::settings;
 use motodesk_client::sync::{self, SyncStatus};
@@ -100,6 +101,8 @@ pub struct Shell {
     backup_note: Option<Reminder>,
     /// A local network without a recovery key written down.
     recovery_missing: bool,
+    /// A PC was removed from the network since the signed-in administrator chose their password.
+    password_outdated: bool,
     /// The screen the notices were last read for: they are read again when it changes.
     noticed_for: SharedString,
     /// The menus of the screen shown, as last drawn: what a pressed shortcut is looked up in.
@@ -198,6 +201,7 @@ impl Shell {
             recovering_gap: false,
             backup_note: None,
             recovery_missing: false,
+            password_outdated: false,
             noticed_for: SharedString::default(),
             menus: Vec::new(),
             watched_page: SharedString::default(),
@@ -262,7 +266,7 @@ impl Shell {
                     col()
                         .gap(m.space_4)
                         .child(
-                            "Un administrateur saisit son identifiant et son mot de passe actuel. Un autre poste du réseau doit être allumé. Les données de ce poste sont conservées.",
+                            "Un administrateur saisit son identifiant et son mot de passe actuel, choisi depuis le dernier retrait d'un poste. Un autre poste du réseau doit être allumé. Les données de ce poste sont conservées.",
                         )
                         .children(form.error.clone().map(|e| Alert::danger().child(e)))
                         .child(FormField::new("Identifiant de l'administrateur").required().child(Input::new(&form.username)))
@@ -340,6 +344,7 @@ impl Shell {
             self.late_closures.clear();
             self.backup_note = None;
             self.recovery_missing = false;
+            self.password_outdated = false;
             return;
         }
         cx.api(
@@ -352,8 +357,19 @@ impl Shell {
         self.refresh_backup_note(cx);
         if !is_local {
             self.recovery_missing = false;
+            self.password_outdated = false;
             return;
         }
+        let me = AuthStore::global(cx).read(cx).user.as_ref().map(|user| user.id.clone());
+        cx.api(
+            |client| async move { network_accounts::list(&client).await },
+            move |this, accounts, cx| {
+                this.password_outdated = accounts.is_ok_and(|accounts| {
+                    accounts.iter().any(|account| account.password_predates_removal && me.as_deref() == Some(account.id.as_str()))
+                });
+                cx.notify();
+            },
+        );
         cx.api(
             |client| async move { recovery::status(&client).await },
             |this, status, cx| {
@@ -463,6 +479,13 @@ impl Shell {
                 Notification::new("network.recovery-key", Status::Warning, "Clé de récupération à noter")
                     .body("Sans elle, un mot de passe administrateur perdu bloque les comptes pour de bon.")
                     .action(go("Créer la clé", router::EMPLOYEES, None)),
+            );
+        }
+        if self.password_outdated {
+            notices.push(
+                Notification::new("network.password", Status::Warning, "Mot de passe à changer")
+                    .body("Un poste a été retiré du réseau et peut connaître votre mot de passe : tant qu'il n'est pas changé, votre compte ne peut ni ajouter ni reconnecter un poste.")
+                    .action(go("Ouvrir les employés", router::EMPLOYEES, None)),
             );
         }
         let (behind, other) = (self.mesh.behind_count, self.mesh.other_version_count);
