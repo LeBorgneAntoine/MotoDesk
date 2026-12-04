@@ -197,9 +197,9 @@ fn commercial(variant: Variant) -> Layout {
         text(&id("meta_num"), 154.0, 29.0, 40.0, 6.0, "{{doc.number}}", BODY.bold().right()),
         text(&id("meta_date_l"), 132.0, 37.0, 22.0, 6.0, "Date", label()),
         text(&id("meta_date"), 154.0, 37.0, 40.0, 6.0, "{{doc.date | date}}", BODY.right()),
-        text(&id("meta_due_l"), 132.0, 45.0, 28.0, 6.0, due_label, label()),
+        text(&id("meta_due_l"), 132.0, 45.0, 28.0, 6.0, &format!("{due_label}{{{{doc.due_date | if}}}}"), label()),
         text(&id("meta_due"), 154.0, 45.0, 40.0, 6.0, "{{doc.due_date | date}}", BODY.right()),
-        text(&id("meta_ref_l"), 132.0, 53.0, 22.0, 6.0, "Réf.", label()),
+        text(&id("meta_ref_l"), 132.0, 53.0, 22.0, 6.0, "Réf.{{vehicle.plate_number | if}}", label()),
         text(&id("meta_ref"), 154.0, 53.0, 40.0, 6.0, "{{vehicle.plate_number}}", BODY.size(8.0).right()),
         frame(&id("client_box"), 12.0, 68.0, 186.0, 30.0, WHITE),
         text(&id("client_l"), 15.0, 70.0, 40.0, 5.0, client_label, label().bold()),
@@ -251,7 +251,7 @@ fn commercial(variant: Variant) -> Layout {
         text(&id("tot_tva"), 158.0, 207.0, 36.0, 7.0, "{{doc.total_tva | price}}", BODY.right()),
         text(&id("tot_ttc_l"), 132.0, 216.0, 30.0, 10.0, "Total TTC", BODY.size(10.0).bold()),
         text(&id("tot_ttc"), 158.0, 216.0, 36.0, 10.0, "{{doc.total_ttc | price}}", BODY.size(11.0).bold().right()),
-        text(&id("notes_l"), 12.0, 196.0, 50.0, 5.0, "NOTES", label().bold()),
+        text(&id("notes_l"), 12.0, 196.0, 50.0, 5.0, "NOTES{{doc.notes | if}}", label().bold()),
         text(&id("notes"), 12.0, 202.0, 110.0, 22.0, "{{doc.notes}}", BODY.size(8.0)),
     ]);
     elements.extend(footer(p));
@@ -283,7 +283,7 @@ fn commercial(variant: Variant) -> Layout {
     match variant {
         Variant::Invoice => elements.extend([
             text(&id("corrects"), 90.0, 70.2, 104.0, 4.0, "{{doc.corrects}}", BODY.size(8.0).bold().right()),
-            text(&id("due_amt_l"), 132.0, 226.0, 30.0, 6.0, "Reste dû", label()),
+            text(&id("due_amt_l"), 132.0, 226.0, 30.0, 6.0, "Reste dû{{doc.outstanding | if}}", label()),
             text(&id("due_amt"), 158.0, 226.0, 36.0, 6.0, "{{doc.outstanding | price}}", BODY.size(8.0).bold().right()),
         ]),
         Variant::Delivery => elements.push(text(
@@ -353,7 +353,7 @@ fn product_sheet() -> Layout {
             104.0,
             110.0,
             28.0,
-            "Marque  {{product.brand}}\nCatégorie  {{product.category}}\nUnité  {{product.unit}}\nStock  {{product.stock}}  (seuil {{product.low_stock}})",
+            "Marque  {{product.brand}}\nCatégorie  {{product.category}}\nUnité  {{product.unit}}\nStock  {{product.stock}}\nSeuil d'alerte  {{product.low_stock}}",
             BODY,
         ),
         text("prd_sec_desc", 12.0, 144.0, 90.0, 6.0, "DESCRIPTION", section()),

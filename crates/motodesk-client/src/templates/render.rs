@@ -126,6 +126,8 @@ fn text_shapes(element: &Element, text: &TextEl, data: &Value, mode: Mode, out: 
         for (row, raw) in text.content.split('\n').enumerate() {
             let pieces: Vec<(Segment, f64)> = tokenize(raw)
                 .into_iter()
+                // A condition writes nothing: the editor shows the text it rules.
+                .filter(|segment| !matches!(segment, Segment::Var { hint: Hint::If, .. }))
                 .map(|segment| {
                     let width = match &segment {
                         Segment::Text(plain) => text_width(plain, size, bold),
