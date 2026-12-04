@@ -40,6 +40,7 @@ pub const SCALARS: &[Variable] = &[
     var("Contact", "contact.phone", "Téléphone", "{{contact.phone}}"),
     var("Contact", "contact.email", "Email", "{{contact.email}}"),
     var("Contact", "contact.website", "Site web", "{{contact.website}}"),
+    var("Légal", "legal.identity", "Forme juridique, capital, RCS", "{{legal.identity}}"),
     var("Légal", "legal.siret", "SIRET", "{{legal.siret}}"),
     var("Légal", "legal.vat_number", "N° TVA intracom.", "{{legal.vat_number}}"),
     var("Légal", "legal.ape_code", "Code APE / NAF", "{{legal.ape_code}}"),
@@ -57,6 +58,8 @@ pub const SCALARS: &[Variable] = &[
     var("Document", "doc.total_tva", "Total TVA", "{{doc.total_tva | price}}"),
     var("Document", "doc.total_ttc", "Total TTC", "{{doc.total_ttc | price}}"),
     only(&[Facture], var("Document", "doc.outstanding", "Reste à payer", "{{doc.outstanding | price}}")),
+    only(&[Facture, Devis], var("Document", "doc.vat_exemption", "Mention d'exonération de TVA", "{{doc.vat_exemption}}")),
+    only(&[Facture], var("Document", "doc.corrects", "Document corrigé (avoir)", "{{doc.corrects}}")),
     var("Client", "client.full_name", "Nom complet", "{{client.full_name}}"),
     var("Client", "client.first_name", "Prénom", "{{client.first_name}}"),
     var("Client", "client.last_name", "Nom", "{{client.last_name}}"),
@@ -130,6 +133,17 @@ pub const LISTS: &[ListVariable] = &[
         kinds: &[Facture],
         fields: &[field("date", "Date", Format::Text), field("method", "Moyen", Format::Text), field("amount", "Montant", Format::Price)],
     },
+    ListVariable {
+        path: "vat_breakdown",
+        label: "TVA par taux",
+        kinds: &[Facture, Devis],
+        fields: &[
+            field("rate", "Taux", Format::Percent),
+            field("base_ht", "Base HT", Format::Price),
+            field("vat", "Montant TVA", Format::Price),
+            field("total_ttc", "Total TTC", Format::Price),
+        ],
+    },
 ];
 
 fn offered(kinds: &[TemplateKind], kind: TemplateKind) -> bool {
@@ -189,8 +203,9 @@ mod tests {
 
         let groups: Vec<&str> = groups_for(Facture).into_iter().map(|(group, _)| group).collect();
         assert_eq!(groups, ["Boutique", "Contact", "Légal", "Banque", "Document", "Client", "Véhicule", "Produit"]);
-        assert_eq!(lists_for(Devis).iter().map(|l| l.path).collect::<Vec<_>>(), ["items", "vehicles"]);
-        assert_eq!(lists_for(Facture).len(), 3);
+        assert_eq!(lists_for(Devis).iter().map(|l| l.path).collect::<Vec<_>>(), ["items", "vehicles", "vat_breakdown"]);
+        assert_eq!(lists_for(Facture).len(), 4);
+        assert!(!lists_for(BonLivraison).iter().any(|l| l.path == "vat_breakdown"));
     }
 
     #[test]

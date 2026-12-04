@@ -2,15 +2,16 @@
 //!
 //! Everything an invoice must carry by law is put together here: who issues it and under which
 //! registration numbers (CGI ann. II art. 242 nonies A), the payment terms and the penalties
-//! for paying late (C. com. art. L441-9), and the amounts line by line. A document that reaches
-//! paper without one of these has to be issued again, so the wording comes from the same
-//! profile the service checks before it agrees to seal anything.
+//! for paying late (C. com. art. L441-9), the amounts line by line and their VAT rate by rate,
+//! why no VAT is charged when none may be, and on a credit note the document it corrects. A
+//! document that reaches paper without one of these has to be issued again, so the wording
+//! comes from the same profile the service checks before it agrees to seal anything.
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, SecondsFormat};
 use motodesk_fiscal::vat::{self, LineInput};
 use serde_json::{json, Map, Value};
 
-use super::interpolate::grouped;
+use super::interpolate::{format_value, grouped, Hint};
 use super::TemplateKind;
 use crate::clients::{format_client_name, format_vehicle_label, ClientDetail};
 use crate::fiscal::ProfileCheck;
@@ -25,6 +26,8 @@ pub struct DocumentContext<'a> {
     pub client: Option<&'a ClientDetail>,
     /// The legal wording, as the service composes it.
     pub profile: Option<&'a ProfileCheck>,
+    /// On a credit note, the document it corrects.
+    pub corrected: Option<&'a Sale>,
 }
 
 /// The kind of template a document is printed with.
@@ -97,6 +100,34 @@ fn items(sale: &Sale) -> Vec<Value> {
         .collect()
 }
 
+/// What the document charges at each VAT rate (CGI ann. II art. 242 nonies A), from the
+/// engine the service sealed it with.
+fn vat_breakdown(sale: &Sale) -> Vec<Value> {
+    let lines: Vec<LineInput> = sale.lines.iter().map(engine_line).collect();
+    vat::document_totals(&lines)
+        .map(|totals| {
+            totals
+                .buckets
+                .iter()
+                .map(|bucket| json!({ "rate": bucket.rate_bp, "base_ht": bucket.base_ht_cents, "vat": bucket.vat_cents, "total_ttc": bucket.total_ttc_cents }))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A credit note says which document it corrects, so that neither can be taken alone (CGI
+/// art. 289 I 5). Empty on any other document.
+fn correction(original: Option<&Sale>) -> String {
+    let Some(original) = original else { return String::new() };
+    let Some(number) = original.reference.as_deref().filter(|number| !number.is_empty()) else { return String::new() };
+    let what = if original.document_kind == "receipt" { "le ticket" } else { "la facture" };
+    let date = original.locked_at.as_ref().or(original.sale_date.as_ref()).map(|date| format_value(Some(&json!(date)), Hint::Date));
+    match date.filter(|date| !date.is_empty()) {
+        Some(date) => format!("Avoir sur {what} n° {number} du {date}"),
+        None => format!("Avoir sur {what} n° {number}"),
+    }
+}
+
 /// The vehicle the document is about, when it names one of the customer's.
 fn vehicle(sale: &Sale, client: Option<&ClientDetail>) -> Value {
     let found = sale.vehicle_id.as_deref().and_then(|id| client?.vehicles.iter().find(|vehicle| vehicle.id == id));
@@ -136,6 +167,7 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
     );
     data.insert("vehicle".into(), vehicle(sale, context.client));
     data.insert("items".into(), Value::Array(items(sale)));
+    data.insert("vat_breakdown".into(), Value::Array(vat_breakdown(sale)));
     data.insert(
         "payments".into(),
         sale.payments.iter().map(|payment| json!({ "date": payment.paid_at, "method": payment_method_label(payment.method.as_deref()), "amount": payment.amount_cents })).collect(),
@@ -157,7 +189,13 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
             // Mandatory wording. Without the profile it still prints: a document short of one
             // mention is better than no document.
             "payment_terms": context.profile.map(|check| check.payment_terms_text.clone()).unwrap_or_else(|| format!("Paiement à {terms} jours.")),
-            "vat_exemption": profile.filter(|profile| !profile.vat_subject).map(|profile| profile.vat_exemption_text.clone()).unwrap_or_default(),
+            // Never beside VAT that is charged: a credit note of an invoice issued while the
+            // business was subject to it still shows that VAT.
+            "vat_exemption": profile
+                .filter(|profile| !profile.vat_subject && sale.total_vat_cents.unwrap_or(0) == 0)
+                .map(|profile| profile.vat_exemption_text.clone())
+                .unwrap_or_default(),
+            "corrects": correction(context.corrected),
         }),
     );
     Value::Object(data)
@@ -215,7 +253,7 @@ mod tests {
             ..Default::default()
         };
         let customer = customer();
-        let data = document_data(&sale(json!({})), &DocumentContext { shop: &shop, client: Some(&customer), profile: Some(&profile) }, now());
+        let data = document_data(&sale(json!({})), &DocumentContext { shop: &shop, client: Some(&customer), profile: Some(&profile), corrected: None }, now());
 
         assert_eq!(data["shop"]["name"], "Garage Demo");
         assert_eq!(
@@ -250,6 +288,7 @@ mod tests {
             (&json!("Paiement à 45 jours. Pénalités de retard…"), &json!(""), &json!("Révision annuelle"))
         );
         assert_eq!(data["payments"], json!([{ "date": "2026-11-05T10:20:00+00:00", "method": "Carte bancaire", "amount": 5_000 }]));
+        assert_eq!(doc["corrects"], "");
     }
 
     #[test]
@@ -258,7 +297,7 @@ mod tests {
         let quote = sale(
             json!({ "status": "quote", "document_kind": "quote", "reference": null, "locked_at": null, "sale_date": null, "client_id": null, "vehicle_id": null }),
         );
-        let data = document_data(&quote, &DocumentContext { shop: &shop, client: None, profile: None }, now());
+        let data = document_data(&quote, &DocumentContext { shop: &shop, client: None, profile: None, corrected: None }, now());
         assert_eq!((&data["client"]["full_name"], &data["client"]["last_name"]), (&json!("Client de passage"), &json!("")));
         assert_eq!(data["vehicle"]["label"], "");
         assert_eq!(
@@ -285,8 +324,42 @@ mod tests {
             profile: CompanyProfile { vat_subject: false, vat_exemption_text: "TVA non applicable, art. 293 B du CGI".into(), ..Default::default() },
             ..Default::default()
         };
-        let data = document_data(&sale(json!({})), &DocumentContext { shop: &json!({}), client: None, profile: Some(&exempt) }, now());
-        assert_eq!(data["doc"]["vat_exemption"], "TVA non applicable, art. 293 B du CGI");
+        let exemption = |extra| {
+            let context = DocumentContext { shop: &json!({}), client: None, profile: Some(&exempt), corrected: None };
+            document_data(&sale(extra), &context, now())["doc"]["vat_exemption"].clone()
+        };
+        assert_eq!(exemption(json!({ "total_vat_cents": 0 })), "TVA non applicable, art. 293 B du CGI");
+        // Not beside VAT that the document does charge.
+        assert_eq!(exemption(json!({})), "");
+    }
+
+    #[test]
+    fn the_vat_is_given_rate_by_rate() {
+        let mixed = sale(json!({ "lines": [
+            { "id": "a", "label": "Pièce", "quantity_milli": 1_000, "unit_price_ht_cents": 10_000, "vat_rate_bp": 2000 },
+            { "id": "b", "label": "Livre", "quantity_milli": 2_000, "unit_price_ht_cents": 1_000, "vat_rate_bp": 550 },
+            { "id": "c", "label": "Autre pièce", "quantity_milli": 1_000, "unit_price_ht_cents": 500, "vat_rate_bp": 2000 },
+        ] }));
+        let data = document_data(&mixed, &DocumentContext { shop: &json!({}), client: None, profile: None, corrected: None }, now());
+        assert_eq!(
+            data["vat_breakdown"],
+            json!([
+                { "rate": 550, "base_ht": 2_000, "vat": 110, "total_ttc": 2_110 },
+                { "rate": 2000, "base_ht": 10_500, "vat": 2_100, "total_ttc": 12_600 },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_credit_note_names_what_it_corrects() {
+        let credit = sale(json!({ "status": "credit_note", "document_kind": "credit_note", "corrects_sale_id": "s0" }));
+        let named = |original: &Sale| {
+            let context = DocumentContext { shop: &json!({}), client: None, profile: None, corrected: Some(original) };
+            document_data(&credit, &context, now())["doc"]["corrects"].clone()
+        };
+        assert_eq!(named(&sale(json!({}))), "Avoir sur la facture n° FA-2026-C1-00007 du 05/11/2026");
+        let ticket = sale(json!({ "status": "receipt", "document_kind": "receipt", "reference": "TK-2026-C1-00002" }));
+        assert_eq!(named(&ticket), "Avoir sur le ticket n° TK-2026-C1-00002 du 05/11/2026");
     }
 
     #[test]

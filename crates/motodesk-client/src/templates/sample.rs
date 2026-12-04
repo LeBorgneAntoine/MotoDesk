@@ -7,6 +7,7 @@
 use chrono::{Duration, NaiveDate};
 use serde_json::{json, Map, Value};
 
+use super::interpolate::grouped;
 use super::TemplateKind;
 use crate::company::Company;
 use crate::settings::AppSetting;
@@ -15,6 +16,52 @@ use crate::settings::AppSetting;
 /// page, under this name.
 pub const LOGO_SOURCE: &str = "motodesk:logo";
 
+/// The legal forms that are companies: their share capital goes with them (C. com. art. R123-238).
+const COMPANY_FORMS: [&str; 8] = ["EURL", "SARL", "SAS", "SASU", "SA", "SNC", "SCI", "SELARL"];
+
+/// A setting as it reads on paper, whether it was saved as text or as a number.
+fn written(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn digits(value: &Value) -> String {
+    written(value).chars().filter(char::is_ascii_digit).collect()
+}
+
+/// What a business prints about itself besides its name and numbers: its legal form, a
+/// company's share capital, and where it is registered (C. com. art. R123-237 and R123-238; a
+/// sole trader says « EI »). What is not filled in is left out.
+fn legal_identity(setting: impl Fn(&str) -> Value) -> String {
+    let form = written(&setting("legal.legal_form"));
+    let upper = form.to_uppercase();
+    let form = if upper == "EI" || upper == "AE" {
+        "Entrepreneur individuel (EI)".to_string()
+    } else {
+        let capital: u64 = digits(&setting("legal.capital_eur")).parse().unwrap_or(0);
+        if COMPANY_FORMS.contains(&upper.as_str()) && capital > 0 {
+            format!("{upper} au capital de {}\u{a0}€", grouped(&capital.to_string()))
+        } else {
+            form
+        }
+    };
+    let city = written(&setting("legal.rcs_city"));
+    let registration = if city.is_empty() {
+        String::new()
+    } else {
+        // The SIREN is the first nine digits of the SIRET, as the service reads it.
+        let mut siren = digits(&setting("legal.siren"));
+        if siren.is_empty() {
+            siren = digits(&setting("legal.siret")).chars().take(9).collect();
+        }
+        format!("RCS {city} {}", grouped(&siren)).trim_end().to_string()
+    };
+    [form, registration].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" — ")
+}
+
 /// Who issues the documents: the shop's names, address, registration numbers and bank, as the
 /// settings hold them.
 pub fn shop_block(company: Option<&Company>, settings: &[AppSetting]) -> Value {
@@ -22,10 +69,15 @@ pub fn shop_block(company: Option<&Company>, settings: &[AppSetting]) -> Value {
     // « Afficher le logo sur les documents » turned off means documents carry none.
     let show_logo = setting("invoicing.show_logo") != Value::Bool(false);
     let has_logo = company.is_some_and(|company| company.has_logo);
+    // The legal name written with the legal settings is the one the service checks before it
+    // seals; the company's own stands in while that one is empty.
+    let legal_name = Some(written(&setting("shop.legal_name")))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| company.map(Company::legal_name).unwrap_or_default().to_string());
     json!({
         "shop": {
             "name": company.map(Company::name).unwrap_or_default(),
-            "legal_name": company.map(Company::legal_name).unwrap_or_default(),
+            "legal_name": legal_name,
             "tagline": setting("shop.tagline"),
             "logo_url": if show_logo && has_logo { LOGO_SOURCE } else { "" },
         },
@@ -47,6 +99,7 @@ pub fn shop_block(company: Option<&Company>, settings: &[AppSetting]) -> Value {
             "legal_form": setting("legal.legal_form"),
             "rcs_city": setting("legal.rcs_city"),
             "capital_eur": setting("legal.capital_eur"),
+            "identity": legal_identity(setting),
         },
         "invoicing": {
             "bank_name": setting("invoicing.bank_name"),
@@ -73,10 +126,11 @@ pub fn demo_shop() -> Value {
         "legal": {
             "siret": "848 392 104 00027", "siren": "848 392 104", "vat_number": "FR84848392104", "ape_code": "4540Z",
             "legal_form": "SARL", "rcs_city": "Rennes", "capital_eur": 8000,
+            "identity": "SARL au capital de 8\u{a0}000\u{a0}€ — RCS Rennes 848\u{a0}392\u{a0}104",
         },
         "invoicing": {
             "bank_name": "Crédit Agricole Ille-et-Vilaine", "bank_iban": "FR76 1548 9000 1234 5678 9012 345", "bank_bic": "AGRIFRPP882",
-            "footer_text": "SARL au capital de 8 000 € — RCS Rennes 848 392 104. TVA acquittée sur les débits.",
+            "footer_text": "TVA acquittée sur les débits.",
         },
     })
 }
@@ -193,6 +247,8 @@ pub fn sample_data(kind: TemplateKind, shop: &Value, payment_terms_days: i64) ->
         }),
     );
     data.insert("items".into(), Value::Array(items));
+    // Every sample line is at 20 %.
+    data.insert("vat_breakdown".into(), json!([{ "rate": 2000, "base_ht": total_ht, "vat": total_ttc - total_ht, "total_ttc": total_ttc }]));
     data.insert(
         "doc".into(),
         json!({
@@ -209,6 +265,7 @@ pub fn sample_data(kind: TemplateKind, shop: &Value, payment_terms_days: i64) ->
             "outstanding": if unpaid { total_ttc } else { 0 },
             "payment_terms": "Paiement à 30 jours. En cas de retard, pénalités égales à 3 fois le taux d'intérêt légal et indemnité forfaitaire de 40 € (C. com. art. L441-10 et D441-5).",
             "vat_exemption": "",
+            "corrects": "",
         }),
     );
     data.insert("payments".into(), json!([{ "date": date, "method": "Carte bancaire", "amount": if unpaid { 0 } else { total_ttc } }]));
@@ -256,6 +313,33 @@ mod tests {
         assert_eq!(invoice["doc"]["outstanding"], invoice["doc"]["total_ttc"]);
         assert_eq!(sample_data(TemplateKind::Devis, &demo_shop(), 30)["doc"]["outstanding"], 0);
         assert_eq!(invoice["vehicles"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn a_business_says_what_it_is_and_where_it_is_registered() {
+        let identity = |pairs: &[(&str, Value)]| {
+            let settings: Vec<AppSetting> = pairs.iter().map(|(key, value)| setting(key, value.clone())).collect();
+            shop_block(None, &settings)["legal"]["identity"].as_str().unwrap().to_string()
+        };
+        let company = [
+            ("legal.legal_form", json!("SARL")),
+            ("legal.capital_eur", json!(8000)),
+            ("legal.rcs_city", json!("Rennes")),
+            ("legal.siret", json!("848 392 104 00027")),
+        ];
+        assert_eq!(identity(&company), "SARL au capital de 8\u{a0}000\u{a0}€ — RCS Rennes 848\u{a0}392\u{a0}104");
+        // A sole trader has no capital, whatever the field holds, and says « EI ».
+        assert_eq!(identity(&[("legal.legal_form", json!("EI")), ("legal.capital_eur", json!(500))]), "Entrepreneur individuel (EI)");
+        assert_eq!(identity(&[("legal.legal_form", json!("AE"))]), "Entrepreneur individuel (EI)");
+        // Nothing is made up for what is not filled in.
+        assert_eq!(identity(&[("legal.legal_form", json!("SAS")), ("legal.capital_eur", json!(0))]), "SAS");
+        assert_eq!(identity(&[]), "");
+
+        // The legal name of the legal settings comes before the company's.
+        let company: Company = serde_json::from_value(json!({ "name": "Atelier", "legal_name": "Ancien nom" })).expect("a company");
+        let named = shop_block(Some(&company), &[setting("shop.legal_name", json!("Atelier Dupont SARL"))]);
+        assert_eq!(named["shop"]["legal_name"], "Atelier Dupont SARL");
+        assert_eq!(shop_block(Some(&company), &[setting("shop.legal_name", json!(" "))])["shop"]["legal_name"], "Ancien nom");
     }
 
     #[test]
