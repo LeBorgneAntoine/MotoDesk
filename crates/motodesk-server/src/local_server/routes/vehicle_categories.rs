@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::routes::catalog;
 use crate::local_server::state::SharedState;
@@ -146,6 +147,7 @@ async fn save(state: &SharedState, list: &[Category]) -> LocalResult<()> {
 
 async fn create(
     State(state): State<SharedState>,
+    _admin: AdminUser,
     Json(input): Json<CategoryInput>,
 ) -> LocalResult<(StatusCode, Json<Vec<Value>>)> {
     let mut categories = load(&state.db).await?;
@@ -168,6 +170,7 @@ async fn create(
 
 async fn update(
     State(state): State<SharedState>,
+    _admin: AdminUser,
     Path(key): Path<String>,
     Json(input): Json<CategoryInput>,
 ) -> LocalResult<Json<Vec<Value>>> {
@@ -180,7 +183,7 @@ async fn update(
     Ok(Json(listed(&state.db).await?))
 }
 
-async fn remove(State(state): State<SharedState>, Path(key): Path<String>) -> LocalResult<Json<Vec<Value>>> {
+async fn remove(State(state): State<SharedState>, _admin: AdminUser, Path(key): Path<String>) -> LocalResult<Json<Vec<Value>>> {
     let mut categories = load(&state.db).await?;
     let at = categories.iter().position(|category| category.key == key).ok_or(LocalError::NotFound)?;
     let used = used_by(&state.db, &key).await?;

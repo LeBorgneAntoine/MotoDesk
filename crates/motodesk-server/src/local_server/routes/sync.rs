@@ -7,6 +7,7 @@ use motodesk_core::sync::SyncStatus;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::LocalResult;
 use crate::local_server::state::SharedState;
 
@@ -24,7 +25,7 @@ pub fn router() -> Router<SharedState> {
 }
 
 /// Send the changes the cloud refused again, now, instead of when their back-off ends.
-async fn retry_refused(State(state): State<SharedState>) -> LocalResult<Json<serde_json::Value>> {
+async fn retry_refused(State(state): State<SharedState>, _admin: AdminUser) -> LocalResult<Json<serde_json::Value>> {
     let n = crate::local_server::sync_log::retry_refused(&state.db).await?;
     state.notify_sync();
     Ok(Json(serde_json::json!({ "retrying": n })))
@@ -34,7 +35,7 @@ async fn retry_refused(State(state): State<SharedState>) -> LocalResult<Json<ser
 /// register's working copies from its journal.
 async fn recover(
     State(state): State<SharedState>,
-    _admin: crate::local_server::auth_guard::AdminUser,
+    _admin: AdminUser,
 ) -> LocalResult<Json<crate::local_server::recovery::RecoveryResult>> {
     Ok(Json(crate::local_server::recovery::recover_from_cloud(&state).await?))
 }
@@ -49,7 +50,7 @@ async fn restore_gap(State(state): State<SharedState>) -> LocalResult<Json<serde
     Ok(Json(serde_json::json!({ "missing": missing })))
 }
 
-async fn dismiss_restore_gap(State(state): State<SharedState>) -> LocalResult<Json<serde_json::Value>> {
+async fn dismiss_restore_gap(State(state): State<SharedState>, _admin: AdminUser) -> LocalResult<Json<serde_json::Value>> {
     sqlx::query("UPDATE sync_state SET seq_gap = 0 WHERE id = 1")
         .execute(&state.db)
         .await?;
@@ -74,7 +75,7 @@ pub struct ForceResyncResult {
     pub cloud_sync_ok: bool,
 }
 
-async fn force_resync(State(state): State<SharedState>) -> LocalResult<Json<ForceResyncResult>> {
+async fn force_resync(State(state): State<SharedState>, _admin: AdminUser) -> LocalResult<Json<ForceResyncResult>> {
     let bootstrap = crate::local_server::bootstrap::force_bootstrap_from_cloud(&state).await?;
     let cloud_sync_ok = crate::local_server::sync_engine::sync_once(&state)
         .await

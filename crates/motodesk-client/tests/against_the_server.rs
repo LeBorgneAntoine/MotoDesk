@@ -917,7 +917,8 @@ async fn import_csv(api: &Client, entity: &str, mode: Mode, match_key: &str, tex
 
 #[tokio::test]
 async fn a_csv_file_becomes_customers_and_products() {
-    let api = client().await;
+    // Importing is an administrator's.
+    let (api, _) = local_network().await;
     let customers = "Nom;Prénom;Email;Téléphone\n\
                      Martin;Léa;lea@example.fr;06 12 34 56 78\n\
                      ;Sans Nom;personne@example.fr;\n\

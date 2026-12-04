@@ -22,6 +22,9 @@ pub mod sync;
 pub mod vehicle_categories;
 pub mod workshop;
 
+#[cfg(test)]
+mod role_tests;
+
 use axum::{middleware, Router};
 
 use crate::local_server::local_auth;
