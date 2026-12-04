@@ -75,4 +75,5 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Restauration : les clés de signature et le secret du réseau d'une sauvegarde étaient écrits dans le trousseau avant d'être vérifiés : une sauvegarde refusée pouvait remplacer la clé en service. Ils ne le sont plus qu'une fois la restauration certaine.
 - Restauration : un fichier endommagé disait « mot de passe incorrect » ; le message cite maintenant les deux causes.
 - Restauration : la date de dernière sauvegarde est conservée dans les données restaurées (le rappel de sauvegarde ne croit plus qu'aucune n'a jamais été faite).
+- Importer des données, modifier les catégories de véhicules, saisir les adresses d’autres postes et relancer certains échanges : le service lui-même le refuse à qui n’est pas administrateur, au lieu de seulement le masquer à l’écran.
 

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::mesh;
 use crate::local_server::mesh::transport::{self, Kind};
@@ -226,6 +227,7 @@ async fn get_static_peers(
 
 async fn put_static_peers(
     State(state): State<SharedState>,
+    _admin: AdminUser,
     Json(body): Json<StaticPeers>,
 ) -> LocalResult<Json<serde_json::Value>> {
     let cleaned: Vec<String> = body

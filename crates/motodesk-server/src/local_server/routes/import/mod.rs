@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::routes::{clients, vehicle_categories};
 use crate::local_server::state::SharedState;
@@ -99,6 +100,7 @@ impl ImportResult {
 
 async fn preview(
     axum::extract::State(state): axum::extract::State<SharedState>,
+    _admin: AdminUser,
     Json(req): Json<ImportRequest>,
 ) -> LocalResult<Json<ImportResult>> {
     let res = run(&state, &req, false).await?;
@@ -107,6 +109,7 @@ async fn preview(
 
 async fn commit(
     axum::extract::State(state): axum::extract::State<SharedState>,
+    _admin: AdminUser,
     Json(req): Json<ImportRequest>,
 ) -> LocalResult<Json<ImportResult>> {
     let res = run(&state, &req, true).await?;
