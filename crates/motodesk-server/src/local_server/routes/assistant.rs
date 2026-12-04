@@ -559,7 +559,8 @@ impl Answer {
         let (result, mut run) = match work.await {
             Ok(done) => done,
             Err(join) => {
-                let message = format!("Le flux s'est interrompu ({join}).");
+                tracing::error!(error = %join, "an answer of the assistant was interrupted");
+                let message = "Une erreur inattendue a interrompu la réponse. Réessayez.".to_string();
                 let _ = assistant::update_message_content(&self.db, &self.message_id, &message).await;
                 let _ = tx.send(Ok(sse_event(&ClientEvent::Error { message }))).await;
                 return;
