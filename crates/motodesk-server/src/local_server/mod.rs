@@ -119,9 +119,14 @@ pub async fn start(default_data_dir: std::path::PathBuf, local_token: String) ->
     let data_dir = crate::previous_install::data_dir_in_use(default_data_dir);
     std::fs::create_dir_all(&data_dir)?;
     // A restore that cannot be applied must not stop the app from starting on its
-    // current data: the failure is logged and the restore stays queued.
+    // current data: the failure is logged and said, and the restore stays queued. Unless that data
+    // could not be put back in its place: going on would open an empty shop.
     if let Err(e) = backup::apply_pending_restore(&data_dir) {
-        tracing::error!(error = %e, "could not apply the pending restore; starting on the current data");
+        if e.is::<crate::startup::StartupError>() {
+            return Err(e);
+        }
+        tracing::error!(error = %format!("{e:#}"), "could not apply the pending restore; starting on the current data");
+        backup::warn_restore_not_applied(&data_dir);
     }
     let db_path = data_dir.join("local.db");
 

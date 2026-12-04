@@ -18,6 +18,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -36,6 +37,7 @@ const KDF_ITERATIONS: u32 = if cfg!(test) { 2_000 } else { DEFAULT_ITERATIONS };
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::fiscal::keys::{self, SigningKeychain, SystemKeychain};
 use crate::local_server::state::SharedState;
+use crate::startup::StartupError;
 
 const BACKUP_FORMAT: u32 = 2;
 pub const EXT: &str = "mgbak";
@@ -49,10 +51,16 @@ const SAFETY_COPY_PREFIX: &str = "local.db.before-restore-";
 /// Present while the restored database has still to be given its new identity. A file, so that
 /// a start interrupted between the swap and that step still takes it.
 const RESTORED_MARKER: &str = "restore.new-identity";
+/// Present while a restored database is being swapped in; holds the name the replaced one goes to.
+const SWAP_RECORD: &str = "restore.swapping";
+/// The files of a live database, by what follows `local.db`.
+const LIVE_SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
 /// Safety copies of replaced databases to keep (each is as large as the database).
 const SAFETY_COPIES_KEPT: usize = 2;
 /// The notification raised while the automatic backup fails.
 const AUTO_FAILED: &str = "backup.auto-failed";
+/// The notification raised when a start could not apply the queued restore.
+const RESTORE_NOT_APPLIED: &str = "backup.restore-not-applied";
 /// Automatic backups to keep; older ones are removed after each new one.
 const AUTO_KEPT: usize = 8;
 pub const MIN_PASSWORD_CHARS: usize = 10;
@@ -123,42 +131,127 @@ fn io_at<'a>(what: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> Lo
 
 // ------------------------------------------------------------- start-up -----
 
-/// Swap a restored database in before the pool opens.
+/// Swap a restored database in before the pool opens. `Ok(true)` when it was.
 ///
 /// The database being replaced is renamed, not deleted: a restore is the one
 /// operation that throws away a day's trading if the wrong file was picked, so
 /// the previous data stays on disk (`local.db.before-restore-<time>`).
+///
+/// All or nothing: when a file cannot be moved, those already moved go back and the restore
+/// stays queued, so an ordinary error means the shop's data is where it was.
+/// [`StartupError::RestoreUnfinished`] means it could not be put back: nothing may open the
+/// database then, as that would create an empty one in its place.
 pub fn apply_pending_restore(data_dir: &Path) -> anyhow::Result<bool> {
+    apply_pending_restore_with(data_dir, &mut rename_retrying)
+}
+
+/// Say that [`apply_pending_restore`] failed and the app goes on with the data from before: it
+/// looks like any other day, and what is entered now is set aside once the restore applies.
+pub fn warn_restore_not_applied(data_dir: &Path) {
+    let next = if data_dir.join(PENDING_DB).exists() {
+        "Quittez Motodesk puis relancez-le avant de saisir quoi que ce soit : une fois appliquée, la restauration met de côté tout ce qui aura été ajouté entre-temps. Si cet avertissement revient, redémarrez l'ordinateur."
+    } else {
+        "Le fichier préparé n'est plus là : refaites la restauration depuis Paramètres › Sauvegardes."
+    };
+    crate::notify::post(
+        RESTORE_NOT_APPLIED,
+        crate::notify::Level::Danger,
+        "Restauration non appliquée",
+        format!("La sauvegarde choisie n'a pas pu être mise en place : Motodesk s'est ouvert sur les données d'avant. {next}"),
+    );
+}
+
+/// How a file is moved; tests make it fail where they choose.
+type Rename<'a> = dyn FnMut(&Path, &Path) -> std::io::Result<()> + 'a;
+
+fn apply_pending_restore_with(data_dir: &Path, rename: &mut Rename) -> anyhow::Result<bool> {
+    undo_unfinished_swap(data_dir, rename)?;
     let incoming = data_dir.join(PENDING_DB);
     if !incoming.exists() {
         return Ok(false);
     }
-    let dest = data_dir.join("local.db");
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let keep = data_dir.join(format!("{SAFETY_COPY_PREFIX}{stamp}"));
+    let keep = format!("{SAFETY_COPY_PREFIX}{stamp}");
 
-    fs::write(data_dir.join(RESTORED_MARKER), b"")?;
+    // On the disk before the first file moves: a start cut off from here on finds it.
+    let mut record = File::create(data_dir.join(SWAP_RECORD))?;
+    record.write_all(keep.as_bytes())?;
+    record.sync_all()?;
+    drop(record);
 
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let from = data_dir.join(format!("local.db{suffix}"));
-        if from.exists() {
-            let to = PathBuf::from(format!("{}{suffix}", keep.display()));
-            fs::rename(&from, &to)?;
-            moved.push((from, to));
-        }
+    if let Err(e) = swap_in(data_dir, &keep, &incoming, rename) {
+        undo_unfinished_swap(data_dir, rename)?;
+        return Err(e);
     }
-    if let Err(e) = fs::rename(&incoming, &dest) {
-        // Put everything back: better the old data than none.
-        for (from, to) in moved.iter().rev() {
-            let _ = fs::rename(to, from);
-        }
-        return Err(e.into());
-    }
+    // Left behind, the next start sees that the swap had gone through and removes it.
+    let _ = fs::remove_file(data_dir.join(SWAP_RECORD));
 
     prune_safety_copies(data_dir);
-    tracing::info!(kept = %keep.display(), "applied pending shop restore");
+    tracing::info!(kept = %keep, "applied pending shop restore");
     Ok(true)
+}
+
+fn swap_in(data_dir: &Path, keep: &str, incoming: &Path, rename: &mut Rename) -> anyhow::Result<()> {
+    // The database leaves first: while it is in its place, nothing has to be put back.
+    for suffix in LIVE_SUFFIXES {
+        let from = data_dir.join(format!("local.db{suffix}"));
+        if from.exists() {
+            rename(&from, &data_dir.join(format!("{keep}{suffix}")))
+                .with_context(|| format!("could not move local.db{suffix} aside"))?;
+        }
+    }
+    fs::write(data_dir.join(RESTORED_MARKER), b"")?;
+    rename(incoming, &data_dir.join("local.db")).context("could not put the restored database in place")?;
+    Ok(())
+}
+
+/// Finish with a swap that [`SWAP_RECORD`] says was started: if it did not go through, put the
+/// shop's files back where they were.
+fn undo_unfinished_swap(data_dir: &Path, rename: &mut Rename) -> anyhow::Result<()> {
+    let record = data_dir.join(SWAP_RECORD);
+    if !record.exists() {
+        return Ok(());
+    }
+    let database = data_dir.join("local.db");
+    let went_through = database.exists() && !data_dir.join(PENDING_DB).exists();
+    if !database.exists() {
+        let keep = fs::read_to_string(&record).unwrap_or_default();
+        if !keep.starts_with(SAFETY_COPY_PREFIX) {
+            return Err(StartupError::RestoreUnfinished { kept: format!("{SAFETY_COPY_PREFIX}…") }.into());
+        }
+        // The database comes back last, for the same reason it leaves first.
+        for suffix in LIVE_SUFFIXES.iter().rev() {
+            let from = data_dir.join(format!("{keep}{suffix}"));
+            let to = data_dir.join(format!("local.db{suffix}"));
+            if from.exists() && !to.exists() {
+                if let Err(e) = rename(&from, &to) {
+                    tracing::error!(error = %e, file = %from.display(), "could not put a file back after a failed restore");
+                    return Err(StartupError::RestoreUnfinished { kept: keep }.into());
+                }
+            }
+        }
+    }
+    if !went_through {
+        // The data that stayed is not a restored one: it keeps its identity.
+        match fs::remove_file(data_dir.join(RESTORED_MARKER)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    fs::remove_file(record)?;
+    Ok(())
+}
+
+/// Move a file at start-up, trying again for a moment when Windows says it is still in use
+/// ([`rename_patiently`] does the same once the service runs).
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fs::rename(from, to)
 }
 
 /// After a restore on a PC that runs without a cloud, give the restored data a new identity
@@ -971,7 +1064,7 @@ mod legacy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_server::test_support::shop;
+    use crate::local_server::test_support::{shop, TestDir};
 
     #[test]
     fn rejects_path_escape() {
@@ -1019,6 +1112,145 @@ mod tests {
         // Nothing pending: nothing happens.
         assert!(!apply_pending_restore(&dir).unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every file of a folder, with what it holds.
+    fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect()
+    }
+
+    /// A shop with its database, the two files SQLite keeps beside it, and a restore queued.
+    fn about_to_restore() -> TestDir {
+        let dir = TestDir::new("restore-swap");
+        fs::write(dir.join("local.db"), b"old data").unwrap();
+        fs::write(dir.join("local.db-wal"), b"old wal").unwrap();
+        fs::write(dir.join("local.db-shm"), b"old shm").unwrap();
+        fs::write(dir.join(PENDING_DB), b"restored data").unwrap();
+        dir
+    }
+
+    /// Moves files, except at the calls (counted from 1) that `fails` picks.
+    fn failing(fails: impl Fn(usize) -> bool) -> impl FnMut(&Path, &Path) -> std::io::Result<()> {
+        let mut call = 0;
+        move |from, to| {
+            call += 1;
+            if fails(call) {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        }
+    }
+
+    /// The one safety copy a swap left, as what its three files hold.
+    fn safety_copy(dir: &Path) -> Vec<Vec<u8>> {
+        files(dir).into_iter().filter(|(name, _)| name.starts_with(SAFETY_COPY_PREFIX)).map(|(_, held)| held).collect()
+    }
+
+    fn whole_old_shop() -> Vec<Vec<u8>> {
+        vec![b"old data".to_vec(), b"old shm".to_vec(), b"old wal".to_vec()]
+    }
+
+    #[test]
+    fn a_restore_that_cannot_move_a_file_changes_nothing() {
+        // The database, its two companions, then the restored one.
+        for broken in 1..=4 {
+            let dir = about_to_restore();
+            let before = files(&dir);
+
+            let error = apply_pending_restore_with(&dir, &mut failing(|call| call == broken)).unwrap_err();
+
+            assert!(!error.is::<StartupError>(), "move {broken}: the app can start on this: {error:#}");
+            assert_eq!(files(&dir), before, "move {broken}: nothing changed and the restore is still queued");
+
+            assert!(apply_pending_restore(&dir).unwrap(), "move {broken}: it applies once the file lets go");
+            assert_eq!(fs::read(dir.join("local.db")).unwrap(), b"restored data");
+            assert_eq!(safety_copy(&dir), whole_old_shop());
+        }
+    }
+
+    #[test]
+    fn a_shop_that_cannot_be_put_back_is_not_started_and_is_put_back_later() {
+        let dir = about_to_restore();
+        let before = files(&dir);
+
+        // The restored database cannot take its place, and nothing can be moved back either.
+        let error = apply_pending_restore_with(&dir, &mut failing(|call| call >= 4)).unwrap_err();
+
+        assert!(matches!(error.downcast_ref(), Some(StartupError::RestoreUnfinished { .. })), "{error:#}");
+        assert!(!dir.join("local.db").exists());
+        assert_eq!(safety_copy(&dir), whole_old_shop(), "nothing is lost");
+
+        // Next start, still held: the same answer, never an empty shop.
+        let again = apply_pending_restore_with(&dir, &mut failing(|_| true)).unwrap_err();
+        assert!(again.is::<StartupError>(), "{again:#}");
+
+        // The restored file has gone meanwhile: the shop comes back as it was.
+        fs::remove_file(dir.join(PENDING_DB)).unwrap();
+        assert!(!apply_pending_restore(&dir).unwrap());
+        let mut as_before = before;
+        as_before.remove(PENDING_DB);
+        assert_eq!(files(&dir), as_before);
+    }
+
+    #[test]
+    fn a_restore_cut_off_halfway_keeps_the_database_and_its_log_together() {
+        // Power lost after the database moved aside, before the files beside it did.
+        let dir = about_to_restore();
+        let keep = format!("{SAFETY_COPY_PREFIX}20260101-000000");
+        fs::write(dir.join(SWAP_RECORD), &keep).unwrap();
+        fs::rename(dir.join("local.db"), dir.join(&keep)).unwrap();
+
+        assert!(apply_pending_restore(&dir).unwrap());
+
+        assert_eq!(fs::read(dir.join("local.db")).unwrap(), b"restored data");
+        assert_eq!(safety_copy(&dir), whole_old_shop(), "one copy, with the sales still in its log");
+        assert!(!dir.join(SWAP_RECORD).exists());
+    }
+
+    #[test]
+    fn a_restore_that_had_gone_through_is_not_undone() {
+        // Only the record was left behind.
+        let dir = TestDir::new("restore-done");
+        let keep = format!("{SAFETY_COPY_PREFIX}20260101-000000");
+        fs::write(dir.join(SWAP_RECORD), &keep).unwrap();
+        fs::write(dir.join(RESTORED_MARKER), b"").unwrap();
+        fs::write(dir.join("local.db"), b"restored data").unwrap();
+        fs::write(dir.join(&keep), b"old data").unwrap();
+        fs::write(dir.join(format!("{keep}-wal")), b"old wal").unwrap();
+
+        assert!(!apply_pending_restore(&dir).unwrap());
+
+        assert!(!dir.join("local.db-wal").exists(), "the old log does not come back beside the new database");
+        assert_eq!(fs::read(dir.join("local.db")).unwrap(), b"restored data");
+        assert!(dir.join(RESTORED_MARKER).exists(), "the restored data still takes its new identity");
+        assert!(!dir.join(SWAP_RECORD).exists());
+    }
+
+    /// What an antivirus does: holds one of the files while Motodesk starts. The shop must not
+    /// be left with its database moved aside, since the next thing a start does is create an
+    /// empty one in its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_another_program_leaves_the_shop_where_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new("restore-held");
+        fs::write(dir.join("local.db"), b"old data").unwrap();
+        fs::write(dir.join("local.db-wal"), b"old wal").unwrap();
+        fs::write(dir.join(PENDING_DB), b"restored data").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("local.db-wal")).unwrap();
+
+        assert!(apply_pending_restore(&dir).is_err());
+        drop(held);
+
+        assert_eq!(fs::read(dir.join("local.db")).ok().as_deref(), Some(&b"old data"[..]), "the database is in its place");
+        assert_eq!(fs::read(dir.join("local.db-wal")).unwrap(), b"old wal");
+        assert!(dir.join(PENDING_DB).exists(), "the restore stays queued");
+        assert!(!dir.join(RESTORED_MARKER).exists(), "the data that stayed keeps its identity");
     }
 
     #[test]

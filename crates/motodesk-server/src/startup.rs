@@ -19,6 +19,9 @@ pub enum StartupError {
     /// An update to the database structure failed (and was rolled back).
     #[error("database update failed: {0}")]
     Migration(String),
+    /// A restore stopped halfway and the database could not be moved back to its place.
+    #[error("a restore stopped halfway: the database is still in {kept}")]
+    RestoreUnfinished { kept: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -67,6 +70,16 @@ pub fn describe(err: &anyhow::Error) -> StartupFailure {
                  à côté de la base) et la base n'a pas été modifiée. Détail : {why}"
             ),
         },
+        Some(StartupError::RestoreUnfinished { kept }) => StartupFailure {
+            kind: "restore_unfinished",
+            title: "La restauration s'est arrêtée en cours de route".into(),
+            message: format!(
+                "Vos données ne sont pas perdues : elles sont dans « {kept} », dans le dossier de données \
+                 de Motodesk, mais n'ont pas pu être remises à leur place. Un autre programme les retient \
+                 sans doute (antivirus, synchronisation de dossiers). Redémarrez l'ordinateur puis relancez \
+                 Motodesk."
+            ),
+        },
         None => unknown(err),
     }
 }
@@ -107,6 +120,9 @@ mod tests {
 
         let migration: anyhow::Error = StartupError::Migration("no such column".into()).into();
         assert!(describe(&migration).message.contains("no such column"));
+
+        let restore: anyhow::Error = StartupError::RestoreUnfinished { kept: "local.db.before-restore-x".into() }.into();
+        assert!(describe(&restore).message.contains("local.db.before-restore-x"));
     }
 
     #[test]
