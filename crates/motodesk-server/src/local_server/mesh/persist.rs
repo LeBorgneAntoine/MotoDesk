@@ -148,8 +148,8 @@ pub(crate) async fn persist_snapshot_with(
         EntityType::Client => {
             sqlx::query(
                 r#"
-                INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $12, $13, $8, $9, $10, $11)
+                INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta, is_company, contact_name, siren, vat_number)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $12, $13, $8, $9, $10, $11, $14, $15, $16, $17)
                 ON CONFLICT(id) DO UPDATE SET
                     first_name = excluded.first_name,
                     last_name = excluded.last_name,
@@ -159,6 +159,10 @@ pub(crate) async fn persist_snapshot_with(
                     notes = excluded.notes,
                     credit_limit_cents = excluded.credit_limit_cents,
                     credit_blocked = excluded.credit_blocked,
+                    is_company = excluded.is_company,
+                    contact_name = excluded.contact_name,
+                    siren = excluded.siren,
+                    vat_number = excluded.vat_number,
                     updated_at = excluded.updated_at,
                     row_version = excluded.row_version,
                     field_meta = excluded.field_meta,
@@ -178,6 +182,10 @@ pub(crate) async fn persist_snapshot_with(
             .bind(&field_meta)
             .bind(p.get("credit_limit_cents").and_then(|v| v.as_i64()))
             .bind(parse_bool(p.get("credit_blocked"), false) as i32)
+            .bind(parse_bool(p.get("is_company"), false) as i32)
+            .bind(p.get("contact_name").and_then(|v| v.as_str()))
+            .bind(p.get("siren").and_then(|v| v.as_str()))
+            .bind(p.get("vat_number").and_then(|v| v.as_str()))
             .execute(&mut **tx)
             .await?;
         }

@@ -324,7 +324,7 @@ pub struct ListQuery {
     pub offset: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct ClientInput {
     pub first_name: Option<String>,
     pub last_name: String,
@@ -336,13 +336,31 @@ pub struct ClientInput {
     pub credit_limit_cents: Option<i64>,
     #[serde(default)]
     pub credit_blocked: Option<bool>,
+    /// A business: `last_name` holds its registered name, and it has no first name.
+    #[serde(default)]
+    pub is_company: bool,
+    /// Who to ask for there.
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    #[serde(default)]
+    pub siren: Option<String>,
+    #[serde(default)]
+    pub vat_number: Option<String>,
 }
 
 /// The rules a client record must meet, and the cleaned-up record to store.
 fn validated_client(b: ClientInput) -> LocalResult<ClientInput> {
+    // Refused rather than dropped: what somebody typed is not thrown away unsaid.
+    let of_a_business = [&b.contact_name, &b.siren, &b.vat_number];
+    if !b.is_company && of_a_business.iter().any(|value| validate::trimmed(value).is_some()) {
+        return Err(LocalError::BadRequest(
+            "contact, SIREN et n° de TVA sont réservés à un client professionnel".into(),
+        ));
+    }
+    let name = if b.is_company { "Raison sociale" } else { "Nom" };
     Ok(ClientInput {
-        first_name: validate::optional("Prénom", &b.first_name, 100)?,
-        last_name: validate::required("Nom", &b.last_name, 100)?,
+        first_name: if b.is_company { None } else { validate::optional("Prénom", &b.first_name, 100)? },
+        last_name: validate::required(name, &b.last_name, 100)?,
         phone: validate::phone(&b.phone)?,
         email: validate::email(&b.email)?,
         address: validate::optional("Adresse", &b.address, 500)?,
@@ -353,6 +371,10 @@ fn validated_client(b: ClientInput) -> LocalResult<ClientInput> {
             validate::MAX_CENTS,
         )?,
         credit_blocked: b.credit_blocked,
+        is_company: b.is_company,
+        contact_name: validate::optional("Contact", &b.contact_name, 100)?,
+        siren: validate::siren(&b.siren)?,
+        vat_number: validate::vat_number(&b.vat_number)?,
     })
 }
 
@@ -400,6 +422,10 @@ struct ClientRow {
     notes: Option<String>,
     credit_limit_cents: Option<i64>,
     credit_blocked: i64,
+    is_company: i64,
+    contact_name: Option<String>,
+    siren: Option<String>,
+    vat_number: Option<String>,
     created_at: String,
     updated_at: String,
     row_version: i64,
@@ -429,6 +455,10 @@ fn row_to_client(r: ClientRow) -> Value {
         "notes": r.notes,
         "credit_limit_cents": r.credit_limit_cents,
         "credit_blocked": r.credit_blocked != 0,
+        "is_company": r.is_company != 0,
+        "contact_name": r.contact_name,
+        "siren": r.siren,
+        "vat_number": r.vat_number,
         "created_at": r.created_at,
         "updated_at": r.updated_at,
     })
@@ -463,6 +493,8 @@ fn search_clause(words: usize) -> String {
             format!(
                 r#" AND (c.last_name LIKE ${n} ESCAPE '\' OR c.first_name LIKE ${n} ESCAPE '\'
                     OR c.phone LIKE ${n} ESCAPE '\' OR c.email LIKE ${n} ESCAPE '\'
+                    OR c.contact_name LIKE ${n} ESCAPE '\' OR c.siren LIKE ${n} ESCAPE '\'
+                    OR c.vat_number LIKE ${n} ESCAPE '\'
                     OR EXISTS (SELECT 1 FROM vehicles v2
                                WHERE v2.client_id = c.id AND v2.deleted_at IS NULL
                                  AND (v2.plate_number LIKE ${n} ESCAPE '\'
@@ -536,9 +568,9 @@ async fn find_client(state: &SharedState, id: Uuid) -> LocalResult<Value> {
     find_client_on(&mut *state.db.acquire().await?, id).await
 }
 
-async fn find_client_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
+pub(crate) async fn find_client_on(conn: &mut sqlx::SqliteConnection, id: Uuid) -> LocalResult<Value> {
     let row: ClientRow = sqlx::query_as(
-        "SELECT id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta FROM clients WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, is_company, contact_name, siren, vat_number, created_at, updated_at, row_version, field_meta FROM clients WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
     .fetch_optional(&mut *conn)
@@ -564,8 +596,8 @@ async fn create(
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         r#"
-        INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12)
+        INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta, is_company, contact_name, siren, vat_number)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, $16)
         "#,
     )
     .bind(id.to_string())
@@ -580,6 +612,10 @@ async fn create(
     .bind(&now)
     .bind(&now)
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
+    .bind(i64::from(body.is_company))
+    .bind(&body.contact_name)
+    .bind(&body.siren)
+    .bind(&body.vat_number)
     .execute(&mut *tx)
     .await?;
 
@@ -607,7 +643,7 @@ async fn update(
 ) -> LocalResult<Json<Value>> {
     let body = validated_client(body)?;
     let existing: ClientRow = sqlx::query_as(
-        "SELECT id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, created_at, updated_at, row_version, field_meta FROM clients WHERE id = $1 AND deleted_at IS NULL",
+        "SELECT id, first_name, last_name, phone, email, address, notes, credit_limit_cents, credit_blocked, is_company, contact_name, siren, vat_number, created_at, updated_at, row_version, field_meta FROM clients WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id.to_string())
     .fetch_optional(&state.db)
@@ -628,6 +664,7 @@ async fn update(
             address = $6, notes = $7,
             credit_limit_cents = $10,
             credit_blocked = COALESCE($11, credit_blocked),
+            is_company = $12, contact_name = $13, siren = $14, vat_number = $15,
             updated_at = $8, row_version = row_version + 1, field_meta = $9
         WHERE id = $1
         "#,
@@ -643,6 +680,10 @@ async fn update(
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
     .bind(body.credit_limit_cents)
     .bind(body.credit_blocked.map(|b| if b { 1i64 } else { 0 }))
+    .bind(i64::from(body.is_company))
+    .bind(&body.contact_name)
+    .bind(&body.siren)
+    .bind(&body.vat_number)
     .execute(&mut *tx)
     .await?;
 
@@ -932,6 +973,7 @@ mod tests {
             notes: None,
             credit_limit_cents: None,
             credit_blocked: None,
+            ..Default::default()
         }
     }
 
@@ -983,6 +1025,56 @@ mod tests {
         .unwrap();
         assert_eq!(ok["last_name"], "Martin");
         assert_eq!(ok["phone"], "06 12 34 56 78");
+    }
+
+    #[tokio::test]
+    async fn a_business_is_kept_with_what_registers_it_and_sealed_under_it() {
+        let state = shop().await;
+        let business = || ClientInput {
+            is_company: true,
+            contact_name: Some("Anne Kerbrat".into()),
+            siren: Some("848 392 104 00027".into()),
+            vat_number: Some("fr 84 848392104".into()),
+            ..client_input("Transports Le Gall")
+        };
+        for (input, field) in [
+            (ClientInput { is_company: false, ..business() }, "professionnel"),
+            (ClientInput { siren: Some("12345".into()), ..business() }, "SIREN"),
+            (ClientInput { vat_number: Some("84848392104".into()), ..business() }, "TVA"),
+            (ClientInput { last_name: " ".into(), ..business() }, "Raison sociale"),
+        ] {
+            let err = create(State(state.clone()), Json(input)).await.unwrap_err();
+            assert!(
+                matches!(&err, LocalError::BadRequest(m) if m.contains(field)),
+                "expected a message about {field}, got {err:?}"
+            );
+        }
+
+        let (_, Json(saved)) = create(State(state.clone()), Json(business())).await.unwrap();
+        assert_eq!(saved["first_name"], Value::Null, "a business has no first name");
+        assert_eq!(saved["siren"], "84839210400027");
+        assert_eq!(saved["vat_number"], "FR84848392104");
+        for typed in ["848392104", "kerbrat", "FR8484"] {
+            assert_eq!(names_found_by(&state, typed).await, ["Transports Le Gall"], "found by {typed}");
+        }
+
+        let sale = sales_tests::new_draft(&state).await;
+        sqlx::query("UPDATE sales SET client_id = $2 WHERE id = $1")
+            .bind(sale.to_string())
+            .bind(saved["id"].as_str().unwrap())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sales_tests::seal(&state, sale).await;
+        let (name, siren): (String, String) = sqlx::query_as(
+            "SELECT json_extract(payload, '$.buyer.name'), json_extract(payload, '$.buyer.siren')
+               FROM fiscal_journal WHERE json_extract(payload, '$.sale_id') = $1",
+        )
+        .bind(sale.to_string())
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((name.as_str(), siren.as_str()), ("Transports Le Gall", "84839210400027"));
     }
 
     #[tokio::test]

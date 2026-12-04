@@ -16,9 +16,10 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::local_server::error::{LocalError, LocalResult};
-use crate::local_server::routes::vehicle_categories;
+use crate::local_server::routes::{clients, vehicle_categories};
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log::append;
+use crate::local_server::validate;
 
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -472,18 +473,31 @@ async fn classify(
 // Clients
 // ===========================================================================
 
-async fn fetch_client_json(state: &SharedState, id: &str) -> LocalResult<Value> {
-    let r: (String, Option<String>, String, Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
-        sqlx::query_as(
-            "SELECT id, first_name, last_name, phone, email, address, notes, created_at, updated_at FROM clients WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_one(&state.db)
-        .await?;
-    Ok(json!({
-        "id": r.0, "first_name": r.1, "last_name": r.2, "phone": r.3, "email": r.4,
-        "address": r.5, "notes": r.6, "created_at": r.7, "updated_at": r.8,
-    }))
+
+/// What a row says about the customer being a business.
+struct Business {
+    /// `None` when the row says nothing either way.
+    is_company: Option<bool>,
+    contact_name: Option<String>,
+    siren: Option<String>,
+    vat_number: Option<String>,
+}
+
+impl Business {
+    fn read(row: &Map<String, Value>) -> Result<Self, String> {
+        let contact_name = get_str(row, "contact_name");
+        let siren = validate::siren(&get_str(row, "siren")).map_err(|e| e.to_string())?;
+        let vat_number = validate::vat_number(&get_str(row, "vat_number")).map_err(|e| e.to_string())?;
+        let described = contact_name.is_some() || siren.is_some() || vat_number.is_some();
+        // A row that carries a business's identifiers is a business, whether or not it says so.
+        let is_company = match get_bool(row, "is_company") {
+            Some(false) if described => {
+                return Err("Contact, SIREN et n° de TVA sont réservés à un client professionnel".to_string())
+            }
+            said => said.or(described.then_some(true)),
+        };
+        Ok(Self { is_company, contact_name, siren, vat_number })
+    }
 }
 
 async fn import_client(
@@ -510,6 +524,9 @@ async fn import_client(
         Plan::Update(id) => (id, OpKind::Update),
     };
 
+    // Read before the preview returns, so that it names the rows the import would refuse.
+    let mut business = Business::read(row)?;
+
     if !write {
         return Ok((
             if matches!(op, OpKind::Insert) {
@@ -522,16 +539,20 @@ async fn import_client(
     }
 
     let now = Utc::now().to_rfc3339();
-    let first_name = get_str(row, "first_name");
+    let mut first_name = get_str(row, "first_name");
     let phone = get_str(row, "phone");
     let email = get_str(row, "email");
     let address = get_str(row, "address");
     let notes = get_str(row, "notes");
 
     if matches!(op, OpKind::Insert) {
+        // A business has no first name; what stood there is who to ask for.
+        if business.is_company == Some(true) {
+            business.contact_name = business.contact_name.or(first_name.take());
+        }
         sqlx::query(
-            r#"INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, created_at, updated_at, row_version, field_meta)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'{}')"#,
+            r#"INSERT INTO clients (id, first_name, last_name, phone, email, address, notes, created_at, updated_at, row_version, field_meta, is_company, contact_name, siren, vat_number)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,1,'{}',$10,$11,$12,$13)"#,
         )
         .bind(&id)
         .bind(&first_name)
@@ -542,13 +563,23 @@ async fn import_client(
         .bind(&notes)
         .bind(&now)
         .bind(&now)
+        .bind(business.is_company == Some(true))
+        .bind(&business.contact_name)
+        .bind(&business.siren)
+        .bind(&business.vat_number)
         .execute(&state.db)
         .await
         .map_err(|e| e.to_string())?;
     } else {
+        // A column the row leaves empty keeps its value. Becoming a business moves the first
+        // name to the contact; ceasing to be one clears what only a business has.
         sqlx::query(
             r#"UPDATE clients SET
-                first_name = COALESCE($2, first_name),
+                first_name = CASE WHEN COALESCE($9, is_company) = 1 THEN NULL ELSE COALESCE($2, first_name) END,
+                contact_name = CASE WHEN COALESCE($9, is_company) = 1 THEN COALESCE($10, contact_name, $2, first_name) END,
+                siren      = CASE WHEN COALESCE($9, is_company) = 1 THEN COALESCE($11, siren) END,
+                vat_number = CASE WHEN COALESCE($9, is_company) = 1 THEN COALESCE($12, vat_number) END,
+                is_company = COALESCE($9, is_company),
                 last_name  = COALESCE($3, last_name),
                 phone      = COALESCE($4, phone),
                 email      = COALESCE($5, email),
@@ -566,15 +597,21 @@ async fn import_client(
         .bind(&address)
         .bind(&notes)
         .bind(&now)
+        .bind(business.is_company)
+        .bind(&business.contact_name)
+        .bind(&business.siren)
+        .bind(&business.vat_number)
         .execute(&state.db)
         .await
         .map_err(|e| e.to_string())?;
     }
 
-    let payload = fetch_client_json(state, &id)
-        .await
-        .map_err(|e| e.to_string())?;
+    // The whole record, as the Clients screen announces it: a column left out here would be
+    // emptied on the other PCs.
     let entity_id = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
+    let mut conn = state.db.acquire().await.map_err(|e| e.to_string())?;
+    let payload = clients::find_client_on(&mut conn, entity_id).await.map_err(|e| e.to_string())?;
+    drop(conn);
     append(
         &state.db,
         device_id,
@@ -1654,6 +1691,39 @@ mod tests {
             .await,
             3,
         );
+    }
+
+    #[tokio::test]
+    async fn an_imported_business_is_announced_whole() {
+        let state = test_state().await;
+        let named = |extra: Value| {
+            let mut fields = row(json!({ "last_name": "Transports Le Gall" }));
+            fields.extend(row(extra));
+            vec![fields]
+        };
+
+        // The identifier says it is a business; its first name is who to ask for.
+        let rows = named(json!({ "first_name": "Anne", "siren": "848 392 104" }));
+        run(&state, &req("clients", "insert", "last_name", false, rows), true).await.unwrap();
+        let (business, first, contact, siren): (i64, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT is_company, first_name, contact_name, siren FROM clients").fetch_one(&state.db).await.unwrap();
+        assert_eq!((business, first, contact.as_deref(), siren.as_deref()), (1, None, Some("Anne"), Some("848392104")));
+
+        // An update that says nothing of them keeps them, and so does what it announces.
+        sqlx::query("UPDATE clients SET credit_limit_cents = 5000").execute(&state.db).await.unwrap();
+        run(&state, &req("clients", "update", "last_name", false, named(json!({ "phone": "0699999999" }))), true).await.unwrap();
+        let (announced,): (String,) = sqlx::query_as("SELECT payload FROM change_log WHERE entity_type = 'client' ORDER BY seq DESC LIMIT 1")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let announced: Value = serde_json::from_str(&announced).unwrap();
+        assert_eq!(
+            (&announced["is_company"], &announced["contact_name"], &announced["siren"], &announced["credit_limit_cents"]),
+            (&json!(true), &json!("Anne"), &json!("848392104"), &json!(5000)),
+        );
+
+        let refused = run(&state, &req("clients", "insert", "", true, named(json!({ "siren": "12" }))), false).await.unwrap();
+        assert_eq!(refused.errored, 1, "the preview names the row the import would refuse");
     }
 
     #[tokio::test]

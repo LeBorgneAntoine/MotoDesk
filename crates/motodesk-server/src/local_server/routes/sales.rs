@@ -924,6 +924,35 @@ pub(crate) struct SealedLot {
     pub reference: String,
 }
 
+/// Who a sealed document is made out to, as it stood that day.
+#[derive(sqlx::FromRow)]
+struct Buyer {
+    first_name: String,
+    last_name: String,
+    address: String,
+    email: String,
+    is_company: bool,
+    contact_name: Option<String>,
+    siren: Option<String>,
+    vat_number: Option<String>,
+}
+
+impl Buyer {
+    fn sealed(&self) -> Value {
+        let mut buyer = json!({
+            "name": format!("{} {}", self.last_name, self.first_name).trim().to_string(),
+            "address": self.address,
+            "email": self.email,
+        });
+        if self.is_company {
+            buyer["contact"] = json!(self.contact_name);
+            buyer["siren"] = json!(self.siren);
+            buyer["vat_number"] = json!(self.vat_number);
+        }
+        buyer
+    }
+}
+
 /// Same as [`seal_document`] but inside the caller's transaction, so a till
 /// checkout can seal and take payment without a hole between the two.
 #[allow(clippy::too_many_arguments)]
@@ -951,8 +980,9 @@ pub(crate) async fn seal_in_tx(
     let totals = compute(lines)?;
     let (_, reference) = fiscal::next_number(tx, register, kind, now.year()).await?;
 
-    let client: Option<(String, String, String, String)> = sqlx::query_as(
-        "SELECT COALESCE(first_name, ''), last_name, COALESCE(address, ''), COALESCE(email, '')
+    let client: Option<Buyer> = sqlx::query_as(
+        "SELECT COALESCE(first_name, '') AS first_name, last_name, COALESCE(address, '') AS address,
+                COALESCE(email, '') AS email, is_company, contact_name, siren, vat_number
          FROM clients WHERE id = (SELECT client_id FROM sales WHERE id = $1)",
     )
     .bind(id.to_string())
@@ -977,11 +1007,7 @@ pub(crate) async fn seal_in_tx(
             "ape_code": profile.ape_code,
             "capital_eur": profile.capital_eur,
         },
-        "buyer": client.as_ref().map(|(first, last, address, email)| json!({
-            "name": format!("{last} {first}").trim().to_string(),
-            "address": address,
-            "email": email,
-        })),
+        "buyer": client.as_ref().map(Buyer::sealed),
         "lines": lines.iter().zip(totals.lines.iter()).map(|(input, computed)| json!({
             "label": input.label,
             "product_id": input.product_id,

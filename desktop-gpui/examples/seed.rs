@@ -103,6 +103,7 @@ async fn seed(folder: PathBuf) -> anyhow::Result<usize> {
                 notes: (i % 11 == 0).then(|| "Préfère être appelé après 18 h.".to_string()),
                 credit_limit_cents: (i % 13 == 0).then_some(150_000),
                 credit_blocked: Some(i % 29 == 7),
+                ..Default::default()
             },
         )
         .await?;

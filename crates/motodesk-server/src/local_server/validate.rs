@@ -58,6 +58,32 @@ pub fn phone(value: &Option<String>) -> LocalResult<Option<String>> {
     Ok(Some(v))
 }
 
+/// A business's SIREN (9 digits) or SIRET (14), however it was spaced.
+pub fn siren(value: &Option<String>) -> LocalResult<Option<String>> {
+    let Some(v) = optional("SIREN", value, 30)? else {
+        return Ok(None);
+    };
+    let digits: String = v.chars().filter(|c| !c.is_whitespace() && *c != '.').collect();
+    if !matches!(digits.len(), 9 | 14) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad("SIREN : saisissez 9 chiffres (SIREN) ou 14 chiffres (SIRET)"));
+    }
+    Ok(Some(digits))
+}
+
+/// An intra-community VAT number: the two letters of the country, then letters or digits.
+pub fn vat_number(value: &Option<String>) -> LocalResult<Option<String>> {
+    let Some(v) = optional("N° de TVA", value, 30)? else {
+        return Ok(None);
+    };
+    let compact: String =
+        v.chars().filter(|c| !c.is_whitespace() && !matches!(c, '.' | '-')).collect::<String>().to_ascii_uppercase();
+    let country = compact.bytes().take(2).filter(u8::is_ascii_uppercase).count() == 2;
+    if !country || !(4..=15).contains(&compact.len()) || !compact.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(bad("N° de TVA : commencez par les deux lettres du pays, par exemple FR12345678901"));
+    }
+    Ok(Some(compact))
+}
+
 /// Not a full RFC 5322 parser: one `@`, something on each side, a dot in the
 /// domain, no spaces. Enough to catch what typos look like.
 pub fn email(value: &Option<String>) -> LocalResult<Option<String>> {

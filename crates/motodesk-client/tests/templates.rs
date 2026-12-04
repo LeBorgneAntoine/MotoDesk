@@ -145,6 +145,30 @@ fn one_line(label: &str) -> Vec<SaleLineInput> {
 }
 
 #[tokio::test]
+async fn an_invoice_to_a_business_names_its_registration_and_who_to_ask_for() {
+    let api = shop().await;
+    starters::install_missing(&api).await.unwrap();
+    let buyer = ClientInput {
+        last_name: "Transports Le Gall".into(),
+        is_company: true,
+        contact_name: Some("Anne Le Gall".into()),
+        siren: Some("848 392 104 00027".into()),
+        vat_number: Some("FR 84 848392104".into()),
+        address: Some("3 quai du Port\n29200 Brest".into()),
+        ..Default::default()
+    };
+    let buyer = clients::create(&api, &buyer).await.unwrap();
+    let input = SaleInput { client_id: Some(buyer.id.clone()), lines: one_line("Revision"), ..Default::default() };
+    let draft = sales::create(&api, &input).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+
+    let page = page_text(&api, &invoice.id).await;
+    for text in ["Transports Le Gall", "SIRET 848 392 104 00027  ·  TVA FR84848392104", "À l'attention de Anne Le Gall", "29200 Brest"] {
+        assert!(page.contains(text), "the invoice says {text:?}:\n{page}");
+    }
+}
+
+#[tokio::test]
 async fn a_sealed_invoice_prints_as_the_original_then_as_copies() {
     let api = shop().await;
     let buyer = ClientInput { last_name: "Kervella".into(), address: Some("3 quai du Port".into()), ..Default::default() };

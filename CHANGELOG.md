@@ -12,6 +12,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
+- Clients professionnels : une fiche peut porter la raison sociale, le SIREN ou SIRET, le numéro de TVA et un contact ; la facture et le devis livrés les impriment.
 - Catégories de véhicules modifiables : dans Parc VN/VO, un administrateur ajoute, renomme et choisit l'icône de chaque catégorie (Moto, Vélo et Électrique au départ) ; les fiches véhicule et produit proposent la même liste. Une roue remplace la voiture comme icône des véhicules.
 - Assistant : posez une question sur l'atelier (« les clients qui ont payé plus de 300 € ce mois-ci ») et le canevas affiche indicateurs et tableau, remplis depuis vos données (clients, paiements, ventes). Avant le premier message, un administrateur choisit ce qui peut être envoyé : en mode protégé, noms et coordonnées sont remplacés par des repères et restent sur le poste. Sous chaque réponse, « Ce qui a été envoyé » et son coût ; une réponse en cours s'arrête d'un bouton.
 - Assistant : tout l'atelier est consultable (véhicules, stock, lignes de vente, atelier, fournisseurs, fichiers partagés), avec graphiques, fiches, chronologies et images. Les tableaux se trient et se filtrent, un clic sur une ligne ouvre la fiche, et « Actualiser » relit les chiffres sans interroger le modèle.
@@ -32,6 +33,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Import : mettre à jour des clients existants n’efface plus leur plafond d’encours sur les autres postes.
 - Documents : la facture et le devis livrés impriment la forme juridique, le capital et le RCS, la TVA détaillée par taux, la mention « TVA non applicable, art. 293 B du CGI » pour une entreprise en franchise, et un avoir nomme la facture qu’il corrige. La dénomination sociale saisie dans les réglages légaux est bien imprimée.
 - Restauration : si un fichier ne peut pas être déplacé au démarrage (retenu par un antivirus, par exemple), la boutique reste telle qu’elle était, la restauration reste en attente et une notification le signale. Elle ne s’ouvre plus vide.
 - Une coupure de courant ou un plantage de Windows ne fait plus perdre les dernières opérations enregistrées, comme un ticket déjà payé : chacune est écrite sur le disque avant d’être confirmée. En contrepartie, un gros import CSV est plus long.
