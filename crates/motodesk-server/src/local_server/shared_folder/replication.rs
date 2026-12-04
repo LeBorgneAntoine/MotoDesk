@@ -33,6 +33,7 @@ use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::local_accounts;
 use crate::local_server::mesh::{catchup, PeerInfo};
 use crate::local_server::state::SharedState;
+use crate::local_server::supervised::{self, Task};
 
 /// Rows asked for in one request.
 const ROW_BATCH: usize = 200;
@@ -564,22 +565,25 @@ async fn fetch_missing(state: &SharedState, peer: &PeerInfo, mut budget: usize) 
 /// Tell the other PCs that something changed here, so they come and look without waiting for
 /// their next round.
 pub fn start(state: SharedState) {
-    tokio::spawn(async move {
-        loop {
-            state.shared_signal.notified().await;
-            // Several changes in a row (an upload) make one announcement.
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            if !local_accounts::is_standalone(&state.db).await {
-                continue;
-            }
-            let peers = state.peers.read().await.clone();
-            for peer in peers {
-                if let Err(e) = ask(&state, &peer, "/mesh/shared/nudge", serde_json::Map::new()).await {
-                    tracing::debug!(peer = %peer.host, error = %e, "shared folder nudge not delivered");
-                }
+    let task = Task { key: "task.shared", title: "Le dossier partagé a rencontré une erreur" };
+    supervised::spawn(task, move || nudge(state.clone()));
+}
+
+async fn nudge(state: SharedState) {
+    loop {
+        state.shared_signal.notified().await;
+        // Several changes in a row (an upload) make one announcement.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if !local_accounts::is_standalone(&state.db).await {
+            continue;
+        }
+        let peers = state.peers.read().await.clone();
+        for peer in peers {
+            if let Err(e) = ask(&state, &peer, "/mesh/shared/nudge", serde_json::Map::new()).await {
+                tracing::debug!(peer = %peer.host, error = %e, "shared folder nudge not delivered");
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
