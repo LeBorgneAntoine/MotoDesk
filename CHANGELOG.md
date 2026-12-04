@@ -32,6 +32,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Documents : la facture et le devis livrés impriment la forme juridique, le capital et le RCS, la TVA détaillée par taux, la mention « TVA non applicable, art. 293 B du CGI » pour une entreprise en franchise, et un avoir nomme la facture qu’il corrige. La dénomination sociale saisie dans les réglages légaux est bien imprimée.
 - Restauration : si un fichier ne peut pas être déplacé au démarrage (retenu par un antivirus, par exemple), la boutique reste telle qu’elle était, la restauration reste en attente et une notification le signale. Elle ne s’ouvre plus vide.
 - Une coupure de courant ou un plantage de Windows ne fait plus perdre les dernières opérations enregistrées, comme un ticket déjà payé : chacune est écrite sur le disque avant d’être confirmée. En contrepartie, un gros import CSV est plus long.
 - Connexion en ligne : les jetons de session ne sont plus écrits en clair sur le disque (fichier de session, et base locale quand le trousseau Windows ne peut pas les garder). Ils sont chiffrés pour votre compte Windows. Une session déjà ouverte le reste.

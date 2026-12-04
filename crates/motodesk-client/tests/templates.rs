@@ -6,9 +6,10 @@ use motodesk_client::fiscal::{self, JournalQuery};
 use motodesk_client::local_account::{self, SetupPayload};
 use motodesk_client::sales::{self, DraftStatus, SaleInput, SaleLineInput};
 use motodesk_client::templates::print::{self, PrintError};
+use motodesk_client::templates::render::Shape;
 use motodesk_client::templates::schema::{Element, Kind, Layout};
 use motodesk_client::templates::{self, starters, ListQuery, Orientation, TemplateInput, TemplateKind};
-use motodesk_client::{company, Client, Cloud, Local, TokenStore};
+use motodesk_client::{company, settings, Client, Cloud, Local, TokenStore};
 use motodesk_server::local_server::{loopback_api, test_support};
 
 /// A shop on a local network, its administrator signed in.
@@ -183,6 +184,68 @@ async fn a_sealed_invoice_prints_as_the_original_then_as_copies() {
     let third = print::prepare(&api, &invoice.id).await.unwrap().finish(&api).await.unwrap();
     assert_eq!(third.trace.map(|trace| trace.copy_number), Some(3));
     assert_eq!(prints_in_the_journal(&api).await, ["document_printed", "document_reprinted", "document_reprinted"]);
+}
+
+/// The words on the pages a document would print, line after line.
+async fn page_text(api: &Client, sale_id: &str) -> String {
+    let pages = print::preview(api, sale_id).await.expect("the document can be drawn");
+    let lines = pages.iter().flat_map(|page| &page.shapes).filter_map(|shape| match shape {
+        Shape::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    // Amounts are written with a no-break space.
+    lines.collect::<Vec<_>>().join("\n").replace('\u{a0}', " ")
+}
+
+/// What the law wants on paper is on the page of the shipped layouts, from what the shop saved
+/// and the documents the service sealed.
+#[tokio::test]
+async fn a_printed_document_carries_its_mandatory_mentions() {
+    let api = shop().await;
+    for (key, value) in [
+        ("shop.legal_name", serde_json::json!("Garage Dupont SARL")),
+        ("legal.legal_form", serde_json::json!("SARL")),
+        ("legal.capital_eur", serde_json::json!(8000)),
+        ("legal.rcs_city", serde_json::json!("Rennes")),
+        ("legal.siret", serde_json::json!("84839210400027")),
+        ("legal.siren", serde_json::json!("")),
+    ] {
+        settings::set(&api, key, &value).await.unwrap();
+    }
+    starters::install_missing(&api).await.unwrap();
+
+    let line = |label: &str, price: i64, rate: i64| SaleLineInput {
+        label: Some(label.into()),
+        quantity_milli: 1_000,
+        unit_price_ht_cents: price,
+        vat_rate_bp: rate,
+        ..Default::default()
+    };
+    let input = SaleInput { sale_date: Some("2026-11-05".into()), lines: vec![line("Revision", 10_000, 2000), line("Livre", 3_000, 550)], ..Default::default() };
+    let draft = sales::create(&api, &input).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+    let number = invoice.reference.clone().unwrap();
+
+    let page = page_text(&api, &invoice.id).await;
+    for text in ["Garage Dupont SARL", "SARL au capital de 8 000 € — RCS Rennes 848 392 104", "Taux de TVA", "5,5 %", "30,00 €", "1,65 €", "20 %", "100,00 €", "20,00 €"] {
+        assert!(page.contains(text), "the invoice says {text:?}:\n{page}");
+    }
+    assert!(!page.contains("293 B"), "VAT is charged: nothing says it is not");
+    assert!(!page.contains("Avoir sur"));
+
+    let note = sales::create_credit_note(&api, &invoice.id).await.unwrap();
+    let page = page_text(&api, &note.id).await;
+    let named = format!("Avoir sur la facture n° {number} du ");
+    assert!(page.contains(&named), "the credit note says {named:?}:\n{page}");
+
+    // A business that may not charge VAT says why on what it issues from then on.
+    settings::set(&api, "vat.is_subject", &serde_json::json!(false)).await.unwrap();
+    let draft = sales::create(&api, &SaleInput { lines: vec![line("Reglage", 4_000, 0)], ..Default::default() }).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+    let page = page_text(&api, &invoice.id).await;
+    assert!(page.contains("TVA non applicable, art. 293 B du CGI."), "{page}");
+    // The note on the earlier invoice still shows the VAT it takes back, and nothing against it.
+    assert!(!page_text(&api, &note.id).await.contains("293 B"));
 }
 
 #[tokio::test]

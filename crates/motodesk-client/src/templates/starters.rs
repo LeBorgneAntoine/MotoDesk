@@ -140,7 +140,7 @@ fn masthead(prefix: &str, title: &str) -> Vec<Element> {
             26.0,
             110.0,
             28.0,
-            "{{shop.legal_name}}\n{{contact.address_line1}}\n{{contact.postal_code}} {{contact.city}}\nTél. {{contact.phone}}  ·  {{contact.email}}",
+            "{{shop.legal_name}}\n{{contact.address_line1}}  {{contact.address_line2}}\n{{contact.postal_code}} {{contact.city}}\nTél. {{contact.phone}}  ·  {{contact.email}}",
             BODY.size(8.0).color(MUTED),
         ),
         text(
@@ -148,10 +148,11 @@ fn masthead(prefix: &str, title: &str) -> Vec<Element> {
             12.0,
             54.0,
             110.0,
-            10.0,
+            4.0,
             "SIRET {{legal.siret}}  ·  TVA {{legal.vat_number}}  ·  APE {{legal.ape_code}}",
             BODY.size(7.0).color(MUTED),
         ),
+        text(&format!("{prefix}_identity"), 12.0, 58.5, 110.0, 6.0, "{{legal.identity}}", BODY.size(7.0).color(MUTED)),
     ]
 }
 
@@ -245,8 +246,34 @@ fn commercial(variant: Variant) -> Layout {
         text(&id("notes"), 12.0, 202.0, 110.0, 22.0, "{{doc.notes}}", BODY.size(8.0)),
     ]);
     elements.extend(footer(p));
+    // What is sold with a price says how its VAT adds up, or why there is none.
+    if variant != Variant::Delivery {
+        elements.extend([
+            Element {
+                id: id("vat"),
+                x: 12.0,
+                y: 226.0,
+                w: 110.0,
+                h: 31.0,
+                kind: Kind::Table(TableEl {
+                    list_binding: "vat_breakdown".to_string(),
+                    columns: vec![
+                        column("Taux de TVA", "rate", 22.0, Format::Percent, Align::Left),
+                        column("Base HT", "base_ht", 26.0, Format::Price, Align::Right),
+                        column("Montant TVA", "vat", 26.0, Format::Price, Align::Right),
+                        column("Total TTC", "total_ttc", 26.0, Format::Price, Align::Right),
+                    ],
+                    row_height: 5.0,
+                    header_height: 6.0,
+                    font_size: 7.5,
+                }),
+            },
+            text(&id("exemption"), 12.0, 257.8, 186.0, 4.0, "{{doc.vat_exemption}}", BODY.size(8.0)),
+        ]);
+    }
     match variant {
         Variant::Invoice => elements.extend([
+            text(&id("corrects"), 90.0, 70.2, 104.0, 4.0, "{{doc.corrects}}", BODY.size(8.0).bold().right()),
             text(&id("due_amt_l"), 132.0, 226.0, 30.0, 6.0, "Reste dû", label()),
             text(&id("due_amt"), 158.0, 226.0, 36.0, 6.0, "{{doc.outstanding | price}}", BODY.size(8.0).bold().right()),
         ]),
@@ -350,14 +377,24 @@ mod tests {
     }
 
     #[test]
-    fn a_commercial_document_has_one_table_bound_to_its_lines() {
-        for kind in [TemplateKind::Facture, TemplateKind::Devis, TemplateKind::BonLivraison] {
+    fn a_commercial_document_lists_its_lines_and_a_priced_one_its_vat() {
+        for (kind, bound) in [
+            (TemplateKind::Facture, &["items", "vat_breakdown"][..]),
+            (TemplateKind::Devis, &["items", "vat_breakdown"][..]),
+            (TemplateKind::BonLivraison, &["items"][..]),
+        ] {
             let layout = starter_layout(kind);
             let tables: Vec<&TableEl> = layout.elements.iter().filter_map(|e| if let Kind::Table(table) = &e.kind { Some(table) } else { None }).collect();
-            assert_eq!(tables.len(), 1);
-            assert_eq!(tables[0].list_binding, "items");
-            assert_eq!(tables[0].columns.iter().map(|c| c.width_pct).sum::<f64>(), 100.0);
+            assert_eq!(tables.iter().map(|table| table.list_binding.as_str()).collect::<Vec<_>>(), bound);
+            for table in tables {
+                assert_eq!(table.columns.iter().map(|c| c.width_pct).sum::<f64>(), 100.0);
+            }
         }
+        // France has five rates a shop can meet; they fit under one another.
+        let invoice = starter_layout(TemplateKind::Facture);
+        let vat = invoice.element("invoice_vat").expect("the VAT table");
+        let Kind::Table(table) = &vat.kind else { panic!("a table") };
+        assert!(table.capacity(vat.h) >= 5);
         // Only the invoice says what is left to pay; only the delivery note is signed.
         let has = |kind, id: &str| starter_layout(kind).element(id).is_some();
         assert!(has(TemplateKind::Facture, "invoice_due_amt") && !has(TemplateKind::Devis, "quote_due_amt"));

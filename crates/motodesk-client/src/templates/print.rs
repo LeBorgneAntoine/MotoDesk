@@ -122,9 +122,15 @@ async fn job(client: &Client, sale: Sale) -> Result<PrintJob, PrintError> {
     let company = company::get(client).await?;
     let settings = settings::list(client).await?;
     let profile = fiscal::check_profile(client).await?;
+    // A credit note is not issued without the number of what it corrects.
+    let corrected = match sale.corrects_sale_id.as_deref() {
+        Some(id) => Some(sales::get(client, id).await?),
+        None => None,
+    };
 
     let shop = shop_block(Some(&company), &settings);
-    let data = document_data(&sale, &DocumentContext { shop: &shop, client: customer.as_ref(), profile: Some(&profile) }, Local::now());
+    let context = DocumentContext { shop: &shop, client: customer.as_ref(), profile: Some(&profile), corrected: corrected.as_ref() };
+    let data = document_data(&sale, &context, Local::now());
     let pictures = pictures(client, company.has_logo, &template.schema, &data).await;
     Ok(PrintJob { sale, layout: template.schema, data, pictures })
 }
