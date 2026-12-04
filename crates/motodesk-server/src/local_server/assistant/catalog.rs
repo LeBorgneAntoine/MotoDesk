@@ -101,7 +101,9 @@ pub enum Personal {
     Note,
     Plate,
     Vin,
-    /// Someone of the shop, or at a supplier.
+    /// A business's SIREN or VAT number, which for a sole trader names the person.
+    Registration,
+    /// Someone of the shop, at a supplier or at a customer's business.
     Person,
     Supplier,
     FileName,
@@ -241,6 +243,10 @@ pub static DATASETS: &[Dataset] = &[
             personal("email", "E-mail", "c.email", Personal::Email),
             personal("address", "Adresse", "c.address", Personal::Address),
             personal("notes", "Notes", "c.notes", Personal::Note),
+            field("is_company", "Professionnel", Kind::Flag, "c.is_company"),
+            personal("contact", "Contact", "c.contact_name", Personal::Person),
+            personal("siren", "SIREN", "c.siren", Personal::Registration),
+            personal("vat_number", "N° TVA", "c.vat_number", Personal::Registration),
             field("created_on", "Créé le", Kind::Date, "substr(c.created_at, 1, 10)"),
             field(
                 "vehicles",

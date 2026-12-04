@@ -48,6 +48,17 @@ pub struct Client {
     /// What the customer still owes; only on a single customer's page.
     #[serde(default)]
     pub outstanding_cents: Option<i64>,
+    /// A business: `last_name` is its registered name, and it has no first name.
+    #[serde(default)]
+    pub is_company: bool,
+    /// Who to ask for there.
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    /// Its SIREN (9 digits) or SIRET (14), without spaces.
+    #[serde(default)]
+    pub siren: Option<String>,
+    #[serde(default)]
+    pub vat_number: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -159,6 +170,10 @@ pub struct ClientInput {
     pub notes: Option<String>,
     pub credit_limit_cents: Option<i64>,
     pub credit_blocked: Option<bool>,
+    pub is_company: bool,
+    pub contact_name: Option<String>,
+    pub siren: Option<String>,
+    pub vat_number: Option<String>,
 }
 
 /// What a vehicle form sends.
@@ -330,6 +345,18 @@ pub fn format_client_name(first_name: Option<&str>, last_name: &str) -> String {
     }
 }
 
+/// "SIREN 848 392 104", or "SIRET 848 392 104 00027": what the number is, written as it is read.
+pub fn format_siren(digits: &str) -> String {
+    let spaced = |part: &str| {
+        part.as_bytes().chunks(3).map(|group| String::from_utf8_lossy(group).into_owned()).collect::<Vec<_>>().join("\u{a0}")
+    };
+    match (digits.get(..9), digits.get(9..)) {
+        (Some(siren), Some("")) => format!("SIREN {}", spaced(siren)),
+        (Some(siren), Some(place)) => format!("SIRET {}\u{a0}{place}", spaced(siren)),
+        _ => format!("SIREN {digits}"),
+    }
+}
+
 /// "Honda CBR 600 (2018)", or "Honda CBR 600" when the year is unknown.
 pub fn format_vehicle_label(make: &str, model: &str, year: Option<i32>) -> String {
     match year {
@@ -349,6 +376,13 @@ mod tests {
         assert_eq!(format_client_name(Some("  "), "Dupont"), "Dupont");
         assert_eq!(format_vehicle_label("Honda", "CBR 600", Some(2018)), "Honda CBR 600 (2018)");
         assert_eq!(format_vehicle_label("Honda", "CBR 600", None), "Honda CBR 600");
+    }
+
+    #[test]
+    fn a_siren_and_a_siret_are_told_apart() {
+        assert_eq!(format_siren("848392104"), "SIREN 848\u{a0}392\u{a0}104");
+        assert_eq!(format_siren("84839210400027"), "SIRET 848\u{a0}392\u{a0}104\u{a0}00027");
+        assert_eq!(format_siren("123"), "SIREN 123");
     }
 
     #[test]

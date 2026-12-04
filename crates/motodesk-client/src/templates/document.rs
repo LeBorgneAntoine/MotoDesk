@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use super::interpolate::{format_value, grouped, Hint};
 use super::TemplateKind;
-use crate::clients::{format_client_name, format_vehicle_label, ClientDetail};
+use crate::clients::{format_client_name, format_siren, format_vehicle_label, Client, ClientDetail};
 use crate::fiscal::ProfileCheck;
 use crate::sales::{payment_method_label, Sale, SaleLine};
 
@@ -144,6 +144,22 @@ fn vehicle(sale: &Sale, client: Option<&ClientDetail>) -> Value {
     })
 }
 
+/// What names a business beside its address: who to ask for, and what it is registered as.
+fn business(client: Option<&Client>) -> [(&'static str, String); 5] {
+    let client = client.filter(|client| client.is_company);
+    let said = |value: Option<&String>| value.cloned().unwrap_or_default();
+    let contact = said(client.and_then(|client| client.contact_name.as_ref()));
+    let siren = said(client.and_then(|client| client.siren.as_ref()));
+    let vat_number = said(client.and_then(|client| client.vat_number.as_ref()));
+    let attention = if contact.is_empty() { String::new() } else { format!("À l'attention de {contact}") };
+    let registered = [
+        (!siren.is_empty()).then(|| format_siren(&siren)),
+        (!vat_number.is_empty()).then(|| format!("TVA {vat_number}")),
+    ];
+    let identity = registered.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+    [("contact_name", contact), ("attention", attention), ("siren", siren), ("vat_number", vat_number), ("identity", identity)]
+}
+
 /// Everything a template can show of this document. `now` dates a document that has no date
 /// of its own yet (a quote still being worked on).
 pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local>) -> Value {
@@ -165,6 +181,9 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
             "email": text(client.and_then(|client| client.email.as_ref())),
         }),
     );
+    if let Some(Value::Object(shown)) = data.get_mut("client") {
+        shown.extend(business(client).map(|(key, value)| (key.to_string(), Value::String(value))));
+    }
     data.insert("vehicle".into(), vehicle(sale, context.client));
     data.insert("items".into(), Value::Array(items(sale)));
     data.insert("vat_breakdown".into(), Value::Array(vat_breakdown(sale)));
@@ -245,6 +264,20 @@ mod tests {
     }
 
     #[test]
+    fn a_business_customer_is_named_with_what_registers_it() {
+        let shop = json!({});
+        let business: ClientDetail = serde_json::from_value(json!({
+            "id": "c1", "last_name": "Transports Le Gall", "is_company": true, "contact_name": "Anne Le Gall",
+            "siren": "848392104", "vat_number": "FR84848392104",
+        }))
+        .unwrap();
+        let data = document_data(&sale(json!({})), &DocumentContext { shop: &shop, client: Some(&business), profile: None, corrected: None }, now());
+        assert_eq!(data["client"]["full_name"], "Transports Le Gall");
+        assert_eq!(data["client"]["attention"], "À l'attention de Anne Le Gall");
+        assert_eq!(data["client"]["identity"], "SIREN 848\u{a0}392\u{a0}104  ·  TVA FR84848392104");
+    }
+
+    #[test]
     fn an_invoice_carries_its_customer_its_lines_and_the_legal_wording() {
         let shop = json!({ "shop": { "name": "Garage Demo" } });
         let profile = ProfileCheck {
@@ -258,7 +291,10 @@ mod tests {
         assert_eq!(data["shop"]["name"], "Garage Demo");
         assert_eq!(
             data["client"],
-            json!({ "first_name": "Léa", "last_name": "Martin", "full_name": "Léa Martin", "address": "12 rue des Lilas\n35000 Rennes", "phone": "06 12 34 56 78", "email": "" })
+            json!({
+                "first_name": "Léa", "last_name": "Martin", "full_name": "Léa Martin", "address": "12 rue des Lilas\n35000 Rennes",
+                "phone": "06 12 34 56 78", "email": "", "contact_name": "", "attention": "", "siren": "", "vat_number": "", "identity": "",
+            })
         );
         assert_eq!(
             data["vehicle"],

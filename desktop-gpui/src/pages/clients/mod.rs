@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use motodesk_client::clients::{
-    self, ClientDetail, ClientListItem, ListQuery, Vehicle, format_client_name, format_vehicle_label,
+    self, ClientDetail, ClientListItem, ListQuery, Vehicle, format_client_name, format_siren, format_vehicle_label,
 };
 use motodesk_client::sales::{self, SaleListItem, status_label};
 use motodesk_client::workshop::{self, WorkshopOrder};
@@ -726,7 +726,15 @@ impl ClientsPage {
         let (id, name) = (client.id.clone(), format_client_name(client.first_name.as_deref(), &client.last_name));
         let stack = self.panels.clone();
 
-        let contact = InfoList::new(vec![
+        let business = client.is_company.then(|| {
+            [
+                InfoItem::new("Contact", client.contact_name.clone()).icon(IconName::CircleUser),
+                InfoItem::new("SIREN / SIRET", client.siren.as_deref().map(format_siren)),
+                InfoItem::new("N° TVA", client.vat_number.clone()),
+            ]
+        });
+        let mut details = business.into_iter().flatten().collect::<Vec<_>>();
+        details.extend([
             InfoItem::new("Téléphone", client.phone.clone()).icon(IconName::Phone),
             InfoItem::new("Courriel", client.email.clone()).icon(IconName::Mail),
             InfoItem::new("Adresse", client.address.clone()).icon(IconName::MapPin).block(),
@@ -741,6 +749,7 @@ impl ClientsPage {
             ),
             InfoItem::new("Notes", client.notes.clone()).icon(IconName::StickyNote).block(),
         ]);
+        let contact = InfoList::new(details);
 
         let count = detail.vehicles.len();
         let vehicles = PanelSection::new("Véhicules")

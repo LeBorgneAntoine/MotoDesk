@@ -225,6 +225,8 @@ pub fn sample_data(kind: TemplateKind, shop: &Value, payment_terms_days: i64) ->
         json!({
             "first_name": "Léa", "last_name": "Martin", "full_name": "Léa Martin",
             "address": "12 rue des Lilas\n35000 Rennes", "phone": "06 12 34 56 78", "email": "lea.martin@example.fr",
+            // The sample customer is a private person.
+            "contact_name": "", "attention": "", "siren": "", "vat_number": "", "identity": "",
         }),
     );
     data.insert("vehicle".into(), vehicle("Yamaha MT-07 (2023)", "AB-123-CD", "JYARM34E8PA000001", "24 680 km"));

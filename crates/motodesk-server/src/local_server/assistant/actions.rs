@@ -90,8 +90,12 @@ const fn named(name: &'static str, key: &'static str, label: &'static str, kind:
 }
 
 const CLIENT: &[Field] = &[
+    field("is_company", "Professionnel", Kind::Flag),
     field("first_name", "Prénom", Kind::Text),
     field("last_name", "Nom", Kind::Text),
+    field("contact_name", "Contact", Kind::Text),
+    field("siren", "SIREN ou SIRET", Kind::Text),
+    field("vat_number", "N° TVA", Kind::Text),
     field("phone", "Téléphone", Kind::Text),
     field("email", "E-mail", Kind::Text),
     field("address", "Adresse", Kind::Text),
@@ -145,7 +149,10 @@ const ORDER: &[Field] = &[
 const MOVEMENTS: &[(&str, &str)] = &[("reception", "Réception"), ("adjustment", "Ajustement")];
 
 /// What each update must send back unchanged: a route replaces the whole record.
-const CLIENT_KEPT: &[&str] = &["first_name", "last_name", "phone", "email", "address", "notes", "credit_limit_cents", "credit_blocked"];
+const CLIENT_KEPT: &[&str] = &[
+    "first_name", "last_name", "phone", "email", "address", "notes", "credit_limit_cents", "credit_blocked", "is_company",
+    "contact_name", "siren", "vat_number",
+];
 const VEHICLE_KEPT: &[&str] = &[
     "vehicle_type", "make", "model", "year", "cylinder_capacity", "vin_or_serial", "plate_number", "odometer_value",
     "odometer_unit", "is_stock", "purchase_price_ht_cents", "selling_price_ttc_cents", "notes",
@@ -157,7 +164,7 @@ const PRODUCT_KEPT: &[&str] = &[
     "variant_label", "variant_attrs",
 ];
 /// Kept by the database as 0 or 1, taken by the routes as true or false.
-const FLAGS: &[&str] = &["credit_blocked", "is_stock", "is_service", "is_active"];
+const FLAGS: &[&str] = &["credit_blocked", "is_company", "is_stock", "is_service", "is_active"];
 
 /// One line of what would change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,7 +631,7 @@ pub fn describe(shop: &[Category]) -> String {
     let text = "Propose une création ou une modification. Rien n'est écrit : la personne voit ce qui changerait et confirme elle-même sur le canevas ; n'annonce jamais que c'est fait.\n\
 Les références (target, client, vehicle, product d'une ligne) désignent une fiche lue avec query : {source: \"q1\", row: 0}, ou [client 3].\n\
 Actions et champs (montants en euros, TVA en %, dates AAAA-MM-JJ) :\n\
-- create_client {fields: last_name*, first_name, phone, email, address, notes}\n\
+- create_client {fields: last_name*, first_name, phone, email, address, notes, is_company, contact_name, siren, vat_number} ; pour un professionnel : is_company vrai et la raison sociale dans last_name\n\
 - update_client {target, fields: les mêmes}\n\
 - create_vehicle {client, fields: make*, model*, vehicle_type (VEHICLE_TYPES), year, plate_number, vin_or_serial, odometer_value, notes}\n\
 - update_vehicle {target, fields: les mêmes}\n\

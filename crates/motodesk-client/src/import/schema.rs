@@ -162,7 +162,7 @@ const SALE_STATUSES: &[(&str, &str)] = &[
 const CLIENTS: Entity = Entity {
     id: "clients",
     label: "Clients",
-    description: "Fiches clients (nom de famille requis).",
+    description: "Fiches clients (nom ou raison sociale requis).",
     match_keys: &["email", "phone", "last_name"],
     fields: &[
         Field {
@@ -170,11 +170,15 @@ const CLIENTS: Entity = Entity {
             ..field("id", "Identifiant (ID)", FieldType::Text)
         },
         field("first_name", "Prénom", FieldType::Text),
-        Field { required: true, ..field("last_name", "Nom", FieldType::Text) },
+        Field { required: true, hint: "La raison sociale pour un professionnel.", ..field("last_name", "Nom", FieldType::Text) },
         field("phone", "Téléphone", FieldType::Text),
         field("email", "E-mail", FieldType::Text),
         field("address", "Adresse", FieldType::Text),
         field("notes", "Notes", FieldType::Text),
+        Field { hint: "Déduit quand un contact, un SIREN ou un n° de TVA est fourni.", ..field("is_company", "Professionnel", FieldType::Flag) },
+        field("contact_name", "Contact", FieldType::Text),
+        field("siren", "SIREN ou SIRET", FieldType::Text),
+        field("vat_number", "N° TVA", FieldType::Text),
     ],
 };
 

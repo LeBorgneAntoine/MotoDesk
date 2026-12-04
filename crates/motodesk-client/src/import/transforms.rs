@@ -124,7 +124,11 @@ impl RowResult {
 fn aliases(key: &str) -> &'static [&'static str] {
     match key {
         "first_name" => &["firstname", "prenom", "prenoms"],
-        "last_name" => &["lastname", "nom", "nomdefamille", "surname", "famille"],
+        "last_name" => &["lastname", "nom", "nomdefamille", "surname", "famille", "raisonsociale"],
+        "is_company" => &["professionnel", "pro", "estprofessionnel", "clientprofessionnel"],
+        "contact_name" => &["contact", "interlocuteur", "nomducontact"],
+        "siren" => &["siret", "numerosiren", "numerosiret", "nsiren", "nsiret"],
+        "vat_number" => &["tva", "numerotva", "ntva", "tvaintra", "tvaintracom", "tvaintracommunautaire"],
         "phone" => &["telephone", "tel", "mobile", "portable", "numero", "gsm"],
         "email" => &["mail", "courriel", "adressemail", "emailaddress"],
         "address" => &["adresse", "addr", "rue", "adresseligne", "addressline"],

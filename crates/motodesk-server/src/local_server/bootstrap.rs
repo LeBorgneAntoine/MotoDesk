@@ -476,6 +476,7 @@ mod tests {
             "clients": [{
                 "id": ids.client, "first_name": "Jean", "last_name": "Dupont", "phone": "0600000000",
                 "credit_limit_cents": 50_000, "credit_blocked": true,
+                "is_company": true, "contact_name": "Anne", "siren": "848392104", "vat_number": "FR84848392104",
                 "created_at": at, "updated_at": at, "row_version": 3, "field_meta": {}
             }],
             "vehicles": [], "categories": [],
@@ -622,6 +623,13 @@ mod tests {
         // Customer fields the old import dropped.
         let limit: Option<i64> = scalar(&pool, "SELECT credit_limit_cents FROM clients WHERE id = $1", &ids.client).await;
         assert_eq!(limit, Some(50_000));
+        let registered: Option<String> = scalar(
+            &pool,
+            "SELECT is_company || ' ' || contact_name || ' ' || siren || ' ' || vat_number FROM clients WHERE id = $1",
+            &ids.client,
+        )
+        .await;
+        assert_eq!(registered.as_deref(), Some("1 Anne 848392104 FR84848392104"), "what another PC sends is kept");
 
         // The invoice arrives sealed, with its number, register and link to the quote.
         let (locked, seq, kind, source): (Option<String>, Option<i64>, String, Option<String>) = sqlx::query_as(

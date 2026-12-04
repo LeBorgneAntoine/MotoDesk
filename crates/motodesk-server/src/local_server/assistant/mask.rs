@@ -24,6 +24,7 @@ fn category(what: Personal) -> &'static str {
         Personal::Note => "note",
         Personal::Plate => "plaque",
         Personal::Vin => "vin",
+        Personal::Registration => "siren",
         Personal::Person => "personne",
         Personal::Supplier => "fournisseur",
         Personal::FileName => "fichier",
