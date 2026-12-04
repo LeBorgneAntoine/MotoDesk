@@ -31,6 +31,7 @@ pub mod test_support;
 use std::sync::Arc;
 
 use axum::Router;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tracing::info;
 
@@ -90,14 +91,25 @@ async fn bind_within(
     }
 }
 
+/// What every route of the service sits behind, whoever calls it.
+///
+/// A handler that crashes answers like any other failure. Left to climb, the crash would take
+/// with it whatever was to bring the answer back, and the screen waiting for it would wait for ever.
+fn guarded<S: Clone + Send + Sync + 'static>(routes: Router<S>) -> Router<S> {
+    routes
+        .layer(CatchPanicLayer::custom(error::crashed))
+        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
+}
+
 /// The loopback business API over `state`: what listens on 127.0.0.1, without the socket.
 pub fn loopback_api(state: state::SharedState) -> Router {
-    Router::new()
-        .merge(routes::health::router())
-        .merge(routes::business_router(state.clone()))
-        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
-        .layer(local_auth::cors_layer())
-        .with_state(state)
+    guarded(
+        Router::new()
+            .merge(routes::health::router())
+            .merge(routes::business_router(state.clone())),
+    )
+    .layer(local_auth::cors_layer())
+    .with_state(state)
 }
 
 /// A running data service: its state, and the loopback API as a value.
@@ -176,10 +188,7 @@ pub async fn start(default_data_dir: std::path::PathBuf, local_token: String) ->
         .local_port
         .store(LOCAL_API_PORT, std::sync::atomic::Ordering::Relaxed);
 
-    let mesh_router = Router::new()
-        .merge(routes::mesh::lan_router())
-        .layer(RequestBodyLimitLayer::new(16 * 1024 * 1024))
-        .with_state(state.clone());
+    let mesh_router = guarded(routes::mesh::lan_router()).with_state(state.clone());
     let mesh_addr = format!("0.0.0.0:{MESH_API_PORT}");
     let mesh_listener = bind_when_free(&mesh_addr, MESH_API_PORT).await?;
     state
@@ -227,6 +236,38 @@ pub async fn start(default_data_dir: std::path::PathBuf, local_token: String) ->
 pub struct LocalApiInfo {
     pub url: String,
     pub token: String,
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn broken() -> &'static str {
+        panic!("on purpose, for the test")
+    }
+
+    /// Called in-process, as the screens call it: the crash comes back as an answer, and the
+    /// service goes on answering.
+    #[tokio::test]
+    async fn a_handler_that_crashes_answers_in_words() {
+        let api: Router = guarded(Router::new().route("/broken", get(broken)).route("/fine", get(|| async { "ok" })));
+        let ask = |path: &'static str| api.clone().oneshot(Request::get(path).body(Body::empty()).unwrap());
+
+        let answer = ask("/broken").await.unwrap();
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(answer.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "internal_error");
+        let said = body["error"]["message"].as_str().unwrap();
+        assert!(said.starts_with("Une erreur inattendue") && !said.contains("on purpose"), "{said}");
+
+        assert_eq!(ask("/fine").await.unwrap().status(), StatusCode::OK);
+    }
 }
 
 #[cfg(test)]

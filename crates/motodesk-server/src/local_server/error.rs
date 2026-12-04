@@ -129,6 +129,12 @@ impl IntoResponse for LocalError {
     }
 }
 
+/// The answer to a request whose handler crashed. The crash itself, and where it happened, is
+/// already in the log (`logs`).
+pub(crate) fn crashed(_: Box<dyn std::any::Any + Send>) -> Response {
+    LocalError::Internal(anyhow::anyhow!("the handler crashed")).into_response()
+}
+
 impl From<sqlx::Error> for LocalError {
     fn from(err: sqlx::Error) -> Self {
         match err {

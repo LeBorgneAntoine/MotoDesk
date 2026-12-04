@@ -9,7 +9,10 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use motodesk_client::Client;
+use motodesk_ui::Status;
 use motodesk_ui::gpui::{App, Context, Global, PathPromptOptions, Task, Window};
+
+use crate::notifications::{self, Notification};
 
 /// What the interface needs to reach the service. Set once the service has started.
 pub struct Backend {
@@ -308,6 +311,17 @@ pub trait ApiExt<V: 'static> {
 /// What a piece of work on the service's threads calls to report to the screen.
 pub type Reporter<E> = Box<dyn Fn(E) + Send + Sync>;
 
+/// Work that crashed before reaching an answer brings the screen nothing to say, so the
+/// notification centre says it. A crash of the service's own handlers does answer, with an error.
+fn say_crashed(cx: &mut App) {
+    notifications::post(
+        Notification::new("work.crashed", Status::Danger, "Une opération a échoué")
+            .body("Une erreur inattendue l'a interrompue. Si un écran reste en attente, fermez-le puis rouvrez-le. Si cela revient, joignez les journaux (Paramètres › Sauvegardes › Diagnostic) à votre demande d'aide.")
+            .dismissible(),
+        cx,
+    );
+}
+
 /// Work on the service's threads that ends when nobody waits for it any more.
 struct GivenUpOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -342,8 +356,12 @@ impl<V: 'static> ApiExt<V> for Context<'_, V> {
                     return;
                 }
             }
-            if let Ok(result) = (&mut answer.0).await {
-                let _ = view.update(cx, |view, cx| done(view, result, cx));
+            match (&mut answer.0).await {
+                Ok(result) => {
+                    let _ = view.update(cx, |view, cx| done(view, result, cx));
+                }
+                Err(lost) if lost.is_panic() => cx.update(say_crashed),
+                Err(_) => {}
             }
         })
     }
@@ -358,11 +376,12 @@ impl<V: 'static> ApiExt<V> for Context<'_, V> {
     {
         let Some(backend) = self.try_global::<Backend>() else { return };
         let answer = backend.runtime.spawn(work(backend.client.clone()));
-        self.spawn(async move |view, cx| {
-            // A task that panicked has no answer to bring back.
-            if let Ok(result) = answer.await {
+        self.spawn(async move |view, cx| match answer.await {
+            Ok(result) => {
                 let _ = view.update(cx, |view, cx| done(view, result, cx));
             }
+            Err(lost) if lost.is_panic() => cx.update(say_crashed),
+            Err(_) => {}
         })
         .detach();
     }
@@ -378,10 +397,14 @@ impl<V: 'static> ApiExt<V> for Context<'_, V> {
     {
         let Some(backend) = self.try_global::<Backend>() else { return };
         let answer = backend.runtime.spawn(work(backend.client.clone()));
-        self.spawn_in(window, async move |view, cx| {
-            if let Ok(result) = answer.await {
+        self.spawn_in(window, async move |view, cx| match answer.await {
+            Ok(result) => {
                 let _ = view.update_in(cx, |view, window, cx| done(view, result, window, cx));
             }
+            Err(lost) if lost.is_panic() => {
+                let _ = cx.update(|_, cx| say_crashed(cx));
+            }
+            Err(_) => {}
         })
         .detach();
     }

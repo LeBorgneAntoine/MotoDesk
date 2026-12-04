@@ -36,6 +36,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Ticket de caisse : la TVA est détaillée par taux (base HT, TVA, TTC), et une entreprise en franchise y imprime sa mention (« TVA non applicable, art. 293 B du CGI »).
 - Documents : une information absente n’imprime plus son libellé seul (« Tél. · », « VIN », « IBAN · BIC », « Réf. »), et la ligne vide ne prend plus de place. Un avoir n’affiche plus d’échéance ni de reste dû.
 - Import : mettre à jour des clients existants n’efface plus leur plafond d’encours sur les autres postes.
+- Une erreur interne du service ne laisse plus un écran en attente sans fin : l’écran affiche une erreur et l’application reste utilisable.
 - Documents : la facture et le devis livrés impriment la forme juridique, le capital et le RCS, la TVA détaillée par taux, la mention « TVA non applicable, art. 293 B du CGI » pour une entreprise en franchise, et un avoir nomme la facture qu’il corrige. La dénomination sociale saisie dans les réglages légaux est bien imprimée.
 - Restauration : si un fichier ne peut pas être déplacé au démarrage (retenu par un antivirus, par exemple), la boutique reste telle qu’elle était, la restauration reste en attente et une notification le signale. Elle ne s’ouvre plus vide.
 - Une coupure de courant ou un plantage de Windows ne fait plus perdre les dernières opérations enregistrées, comme un ticket déjà payé : chacune est écrite sur le disque avant d’être confirmée. En contrepartie, un gros import CSV est plus long.
