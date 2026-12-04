@@ -2,7 +2,12 @@
 //!
 //! `{{client.full_name}}` is replaced by the value found at that path in the document's data;
 //! `{{doc.total_ttc | price}}` also says how to write it. A path that leads nowhere is replaced
-//! by nothing, so a template half filled in still prints cleanly.
+//! by nothing.
+//!
+//! So that a template half filled in still prints cleanly, what would only be a label is left
+//! out with it: between two « · » of a line, a short text whose variables all say nothing
+//! (« Tél. {{client.phone}} »), and a line with nothing left takes no room. `{{path | if}}` writes
+//! nothing and keeps what is around it only when there is a value: « Réf.{{vehicle.plate_number | if}} ».
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use serde_json::Value;
@@ -21,6 +26,8 @@ pub enum Hint {
     /// Basis points: `2000` reads « 20 % ».
     Percent,
     Date,
+    /// Writes nothing: what stands around it is printed only when the value is there.
+    If,
 }
 
 impl Hint {
@@ -30,6 +37,7 @@ impl Hint {
             "qty" => Hint::Qty,
             "percent" => Hint::Percent,
             "date" => Hint::Date,
+            "if" => Hint::If,
             _ => Hint::Text,
         }
     }
@@ -97,9 +105,14 @@ fn day(text: &str) -> Option<String> {
     Some(date.format("%d/%m/%Y").to_string())
 }
 
+/// A value that says something: neither missing nor an empty text.
+fn said(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| !matches!(value, Value::Null) && value.as_str() != Some(""))
+}
+
 /// Write a value the way `hint` asks. Nothing is written for a missing or empty value.
 pub fn format_value(value: Option<&Value>, hint: Hint) -> String {
-    let Some(value) = value.filter(|value| !matches!(value, Value::Null) && value.as_str() != Some("")) else { return String::new() };
+    let Some(value) = said(value) else { return String::new() };
     match hint {
         // Every amount handed to a template is whole cents.
         Hint::Price => number(value).map_or_else(|| plain(value), |cents| format!("{}{NBSP}€", french_number(cents / 100.0, 2, true))),
@@ -108,6 +121,7 @@ pub fn format_value(value: Option<&Value>, hint: Hint) -> String {
         Hint::Percent => number(value).map_or_else(|| plain(value), |bp| format!("{}{NBSP}%", french_number(bp / 100.0, 2, false))),
         Hint::Date => value.as_str().and_then(day).unwrap_or_else(|| plain(value)),
         Hint::Text => plain(value),
+        Hint::If => String::new(),
     }
 }
 
@@ -168,15 +182,90 @@ pub fn tokenize(text: &str) -> Vec<Segment> {
     out
 }
 
-/// Replace every variable of `text` by its value in `data`.
+/// The mark between two facts on a line.
+const BETWEEN: char = '·';
+
+/// The most characters taken for the label of what follows (« Tél. », « N° de série »). Longer
+/// is a sentence, printed even when something in it is missing.
+const LABEL: usize = 24;
+
+/// What lies between two [`BETWEEN`] marks of a line, being filled in.
+#[derive(Default)]
+struct Fact {
+    written: String,
+    /// The text around the variables.
+    around: String,
+    has_variable: bool,
+    has_value: bool,
+    /// A `| if` found nothing.
+    ruled_out: bool,
+}
+
+impl Fact {
+    fn text(&mut self, character: char) {
+        self.written.push(character);
+        self.around.push(character);
+    }
+
+    fn variable(&mut self, value: Option<&Value>, hint: Hint) {
+        self.has_variable = true;
+        if hint == Hint::If {
+            match said(value) {
+                Some(_) => self.has_value = true,
+                None => self.ruled_out = true,
+            }
+            return;
+        }
+        let written = format_value(value, hint);
+        self.has_value |= !written.is_empty();
+        self.written.push_str(&written);
+    }
+
+    /// Nothing here to print: only a label, with nothing to name.
+    fn is_hollow(&self) -> bool {
+        self.ruled_out || (self.has_variable && !self.has_value && self.around.trim().chars().count() <= LABEL)
+    }
+}
+
+/// A line as it prints, or `None` when its variables left nothing of it: it then takes no room.
+/// A line without variables stays as written, blank or not.
+fn printed_line(facts: Vec<Fact>) -> Option<String> {
+    let has_variable = facts.iter().any(|fact| fact.has_variable);
+    let hollow = facts.iter().any(Fact::is_hollow);
+    let kept = facts.into_iter().filter(|fact| !fact.is_hollow()).map(|fact| fact.written);
+    let line = if hollow {
+        let kept: Vec<String> = kept.map(|written| written.trim().to_string()).filter(|written| !written.is_empty()).collect();
+        kept.join("  ·  ")
+    } else {
+        kept.collect::<Vec<_>>().join("·")
+    };
+    (!has_variable || !line.trim().is_empty()).then_some(line)
+}
+
+/// Replace every variable of `text` by its value in `data`, leaving out what only labelled a
+/// value that is not there.
 pub fn interpolate(text: &str, data: &Value) -> String {
-    tokenize(text)
-        .into_iter()
-        .map(|segment| match segment {
-            Segment::Text(text) => text,
-            Segment::Var { path, hint } => format_value(resolve(&path, data), hint),
-        })
-        .collect()
+    let (mut lines, mut facts, mut fact) = (Vec::new(), Vec::new(), Fact::default());
+    for segment in tokenize(text) {
+        match segment {
+            Segment::Text(text) => {
+                for character in text.chars() {
+                    match character {
+                        '\n' => {
+                            facts.push(std::mem::take(&mut fact));
+                            lines.extend(printed_line(std::mem::take(&mut facts)));
+                        }
+                        BETWEEN => facts.push(std::mem::take(&mut fact)),
+                        other => fact.text(other),
+                    }
+                }
+            }
+            Segment::Var { path, hint } => fact.variable(resolve(&path, data), hint),
+        }
+    }
+    facts.push(fact);
+    lines.extend(printed_line(facts));
+    lines.join("\n")
 }
 
 /// The path of a text that is one variable and nothing else (the source of a picture).
@@ -201,8 +290,34 @@ mod tests {
         assert_eq!(interpolate("Total {{doc.total_ttc | price}}", &data), "Total 123,45\u{a0}€");
         assert_eq!(interpolate("{{doc.total_ttc|price}}", &data), "123,45\u{a0}€");
         // A path through something that is not an object leads nowhere.
-        assert_eq!(interpolate("[{{client.first_name.x}}]", &data), "[]");
+        assert!(resolve("client.first_name.x", &data).is_none());
         assert_eq!(interpolate("", &data), "");
+    }
+
+    #[test]
+    fn a_label_with_nothing_to_name_is_left_out() {
+        let data = json!({ "shop": { "siret": "123", "vat": "", "ape": "4540Z", "phone": "", "email": "a@b.fr", "iban": "" }, "doc": { "zero": 0 } });
+        let print = |text: &str| interpolate(text, &data);
+        assert_eq!(print("SIRET {{shop.siret}}  ·  TVA {{shop.vat}}  ·  APE {{shop.ape}}"), "SIRET 123  ·  APE 4540Z");
+        assert_eq!(print("Tél. {{shop.phone}}  ·  {{shop.email}}"), "a@b.fr");
+        // Nothing to say: the whole line goes, and what follows moves up.
+        assert_eq!(print("Garage\nTél. {{shop.phone}}\n{{shop.vat}}  {{shop.phone}}\n{{shop.email}}"), "Garage\na@b.fr");
+        assert_eq!(print("IBAN {{shop.iban}}  ·  BIC {{shop.bic}}"), "");
+        // What has all its values is printed as written, and so are blank lines left on purpose.
+        assert_eq!(print("{{shop.siret}} ·{{shop.ape}}\n\nfin"), "123 ·4540Z\n\nfin");
+        // A sentence is not a label.
+        assert_eq!(print("Nos coordonnées bancaires figurent ici : {{shop.iban}}"), "Nos coordonnées bancaires figurent ici : ");
+        // Zero is a value.
+        assert_eq!(print("Reste {{doc.zero | price}}"), "Reste 0,00\u{a0}€");
+    }
+
+    #[test]
+    fn a_condition_prints_what_is_around_it_only_with_a_value() {
+        let data = json!({ "doc": { "plate": "AB-123-CD", "due": "", "left": 0 } });
+        assert_eq!(interpolate("Réf.{{doc.plate | if}}", &data), "Réf.");
+        assert_eq!(interpolate("Échéance{{doc.due | if}}", &data), "");
+        assert_eq!(interpolate("Reste dû{{doc.left | if}}", &data), "Reste dû");
+        assert_eq!(interpolate("A{{doc.missing|if}}  ·  B", &data), "B");
     }
 
     #[test]

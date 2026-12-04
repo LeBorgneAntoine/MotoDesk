@@ -33,6 +33,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Documents : une information absente n’imprime plus son libellé seul (« Tél. · », « VIN », « IBAN · BIC », « Réf. »), et la ligne vide ne prend plus de place. Un avoir n’affiche plus d’échéance ni de reste dû.
 - Import : mettre à jour des clients existants n’efface plus leur plafond d’encours sur les autres postes.
 - Documents : la facture et le devis livrés impriment la forme juridique, le capital et le RCS, la TVA détaillée par taux, la mention « TVA non applicable, art. 293 B du CGI » pour une entreprise en franchise, et un avoir nomme la facture qu’il corrige. La dénomination sociale saisie dans les réglages légaux est bien imprimée.
 - Restauration : si un fichier ne peut pas être déplacé au démarrage (retenu par un antivirus, par exemple), la boutique reste telle qu’elle était, la restauration reste en attente et une notification le signale. Elle ne s’ouvre plus vide.

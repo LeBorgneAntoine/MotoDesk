@@ -144,6 +144,30 @@ fn one_line(label: &str) -> Vec<SaleLineInput> {
     vec![SaleLineInput { label: Some(label.into()), quantity_milli: 1_000, unit_price_ht_cents: 10_000, vat_rate_bp: 2000, ..Default::default() }]
 }
 
+/// What the shop or the sale does not say leaves no label behind on the shipped layouts.
+#[tokio::test]
+async fn an_absent_value_leaves_no_label_on_the_page() {
+    let api = shop().await;
+    starters::install_missing(&api).await.unwrap();
+    // A sale over the counter: no customer, no vehicle, no note, and a shop with no bank.
+    let draft = sales::create(&api, &SaleInput { lines: one_line("Revision"), ..Default::default() }).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+    let page = page_text(&api, &invoice.id).await;
+    for label in ["Tél.", "VIN", "IBAN", "BIC", "Réf.", "NOTES"] {
+        assert!(!page.contains(label), "nothing to put after {label:?}:\n{page}");
+    }
+    for label in ["Échéance", "Reste dû"] {
+        assert!(page.contains(label), "the invoice says {label:?}:\n{page}");
+    }
+
+    // Nothing falls due on a credit note.
+    let note = sales::create_credit_note(&api, &invoice.id).await.unwrap();
+    let page = page_text(&api, &note.id).await;
+    for label in ["Échéance", "Reste dû"] {
+        assert!(!page.contains(label), "a credit note has no {label:?}:\n{page}");
+    }
+}
+
 #[tokio::test]
 async fn an_invoice_to_a_business_names_its_registration_and_who_to_ask_for() {
     let api = shop().await;

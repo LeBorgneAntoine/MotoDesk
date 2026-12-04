@@ -184,6 +184,7 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
     if let Some(Value::Object(shown)) = data.get_mut("client") {
         shown.extend(business(client).map(|(key, value)| (key.to_string(), Value::String(value))));
     }
+    let credit_note = sale.document_kind == "credit_note";
     data.insert("vehicle".into(), vehicle(sale, context.client));
     data.insert("items".into(), Value::Array(items(sale)));
     data.insert("vat_breakdown".into(), Value::Array(vat_breakdown(sale)));
@@ -198,13 +199,14 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
             "title": document_title(sale),
             "kind": sale.document_kind,
             "date": issued,
-            "due_date": days_after(&issued, terms),
+            // Nothing falls due on a credit note, and nobody has anything left to pay on it.
+            "due_date": if credit_note { String::new() } else { days_after(&issued, terms) },
             "notes": text(sale.notes.as_ref()),
             "total_ht": sale.total_ht_cents.unwrap_or(0),
             "total_tva": sale.total_vat_cents.unwrap_or(0),
             "total_ttc": sale.total_ttc_cents.unwrap_or(0),
             "paid": sale.paid_cents,
-            "outstanding": sale.outstanding_cents,
+            "outstanding": (!credit_note).then_some(sale.outstanding_cents),
             // Mandatory wording. Without the profile it still prints: a document short of one
             // mention is better than no document.
             "payment_terms": context.profile.map(|check| check.payment_terms_text.clone()).unwrap_or_else(|| format!("Paiement à {terms} jours.")),
