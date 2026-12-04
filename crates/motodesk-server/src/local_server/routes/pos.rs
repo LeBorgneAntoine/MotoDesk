@@ -13,7 +13,7 @@ use axum::{
 use chrono::Utc;
 use motodesk_core::entity::EntityType;
 use motodesk_core::sync::OpKind;
-use motodesk_fiscal::{numbering::DocumentKind, FiscalEventType};
+use motodesk_fiscal::{numbering::DocumentKind, vat::VatBucket, FiscalEventType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -576,7 +576,8 @@ async fn print_ticket(
     .await?;
     let sale = load_sale(&state, id).await?;
     let profile = mentions::load(&state.db).await?;
-    let text = ticket_text(&profile, &sale, reprint["duplicata"].as_bool().unwrap_or(false));
+    let vat = sealed_vat(&state, id).await?;
+    let text = ticket_text(&profile, &sale, &vat, reprint["duplicata"].as_bool().unwrap_or(false));
     let kick = body.kick_drawer.unwrap_or(false);
     let bytes = escpos::render_ticket(&text, kick);
     if let Some(target) = body.target.as_deref().filter(|s| !s.is_empty()) {
@@ -641,7 +642,43 @@ fn quantity_label(quantity_milli: i64) -> String {
     }
 }
 
-fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, duplicata: bool) -> String {
+/// `text` centred on as many lines as it needs, broken between words.
+fn ticket_paragraph(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= TICKET_WIDTH => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines.iter().map(|line| ticket_center(line)).collect()
+}
+
+/// A rate and what it amounts to, in the four columns of the VAT table.
+fn vat_row(rate: &str, base: &str, vat: &str, total: &str) -> String {
+    format!("{rate:<6}{base:>12}{vat:>12}{total:>12}")
+}
+
+/// What the document charged at each VAT rate, as sealed in its journal entry. Empty when this
+/// PC holds no such entry.
+async fn sealed_vat(state: &SharedState, sale_id: Uuid) -> LocalResult<Vec<VatBucket>> {
+    let payload: Option<(String,)> = sqlx::query_as(
+        "SELECT payload FROM fiscal_journal
+          WHERE sale_id = $1 AND event_type IN ('invoice', 'receipt', 'credit_note')",
+    )
+    .bind(sale_id.to_string())
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(payload
+        .and_then(|(payload,)| serde_json::from_str::<Value>(&payload).ok())
+        .and_then(|mut payload| serde_json::from_value(payload["vat_breakdown"].take()).ok())
+        .unwrap_or_default())
+}
+
+fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, vat_rates: &[VatBucket], duplicata: bool) -> String {
     let rule = "-".repeat(TICKET_WIDTH);
     let mut out: Vec<String> = Vec::new();
 
@@ -708,6 +745,27 @@ fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, duplicata: bool
         out.push(ticket_row("Total TTC", &euros(ttc)));
     }
     out.push(rule.clone());
+
+    let charged = total_vat.unwrap_or(0) != 0;
+    // What is charged at each rate (CGI ann. II art. 242 nonies A).
+    if charged && !vat_rates.is_empty() {
+        out.push(vat_row("Taux", "Base HT", "TVA", "TTC"));
+        for bucket in vat_rates {
+            out.push(vat_row(
+                &format!("{} %", percent_label(bucket.rate_bp)),
+                &euros(bucket.base_ht_cents),
+                &euros(bucket.vat_cents),
+                &euros(bucket.total_ttc_cents),
+            ));
+        }
+        out.push(rule.clone());
+    }
+    // Why no VAT is charged. Never beside VAT that is: a credit note of a ticket issued while the
+    // business was subject to it still shows that VAT.
+    if !profile.vat_subject && !charged && !profile.vat_exemption_text.trim().is_empty() {
+        out.extend(ticket_paragraph(&profile.vat_exemption_text));
+        out.push(rule.clone());
+    }
 
     if let Some(pays) = sale.get("payments").and_then(|v| v.as_array()) {
         for p in pays {
@@ -1558,7 +1616,12 @@ mod tests {
                         "vat_rate_bp": 2000, "discount_bp": 0}],
             "payments": [{"method": "cash", "amount_cents": 25200}]
         });
-        let text = ticket_text(&profile, &sale, false);
+        let rate = |rate_bp, base_ht_cents, vat_cents| VatBucket { rate_bp, base_ht_cents, vat_cents, total_ttc_cents: base_ht_cents + vat_cents };
+        let text = ticket_text(&profile, &sale, &[rate(550, 1_000, 55), rate(2_000, 21_000, 4_200)], false);
+        assert!(text.contains("Taux       Base HT         TVA         TTC"), "{text}");
+        assert!(text.contains("5,5 %      10,00 €      0,55 €     10,55 €"), "{text}");
+        assert!(text.contains("20 %      210,00 €     42,00 €    252,00 €"), "{text}");
+        assert!(!text.contains("293 B"), "VAT is charged: nothing says it is not: {text}");
         assert!(text.contains("252,00 €"), "{text}");
         assert!(text.contains("144,00 €"), "{text}");
         assert!(text.contains("Espèces"), "{text}");
@@ -1568,6 +1631,80 @@ mod tests {
         assert!(text.contains("11/11/2026"), "{text}");
         assert!(!text.contains(" c\n"), "no raw cents: {text}");
         assert!(text.lines().all(|l| l.chars().count() <= 42), "{text}");
+    }
+
+    #[test]
+    fn a_ticket_without_vat_says_why_and_shows_no_rate() {
+        let wording = "TVA non applicable, art. 293 B du CGI. Prix nets, sans taxe à récupérer.";
+        let profile = mentions::CompanyProfile { vat_subject: false, vat_exemption_text: wording.into(), ..Default::default() };
+        let sale = |vat: i64| json!({ "total_ht_cents": 5000, "total_vat_cents": vat, "total_ttc_cents": 5000 + vat, "lines": [] });
+        let nothing = [VatBucket { rate_bp: 0, base_ht_cents: 5_000, vat_cents: 0, total_ttc_cents: 5_000 }];
+
+        let text = ticket_text(&profile, &sale(0), &nothing, false);
+        let said = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(wording), "the whole wording, over as many lines as it takes: {text}");
+        assert!(text.lines().all(|l| l.chars().count() <= 42), "{text}");
+        assert!(!text.contains("Base HT"), "{text}");
+
+        // A credit note of a ticket sold while VAT was charged still shows it.
+        assert!(!ticket_text(&profile, &sale(1000), &[], false).contains("293 B"));
+        // A business subject to VAT says nothing of the exemption, whatever it has typed.
+        let subject = mentions::CompanyProfile { vat_subject: true, ..profile.clone() };
+        assert!(!ticket_text(&subject, &sale(0), &nothing, false).contains("293 B"));
+    }
+
+    /// The table prints what the journal sealed, rate by rate.
+    #[tokio::test]
+    async fn a_printed_ticket_gives_the_vat_rate_by_rate() {
+        let state = shop().await;
+        let line = |label: &str, price: i64, rate: i64| LineInputBody {
+            product_id: None,
+            label: Some(label.into()),
+            quantity_milli: 1_000,
+            unit_price_ht_cents: price,
+            vat_rate_bp: rate,
+            discount_bp: 0,
+            unit_price_ttc_cents: None,
+        };
+        let (_, Json(out)) = checkout(
+            State(state.clone()),
+            Json(CheckoutBody {
+                client_id: None,
+                kind: None,
+                notes: None,
+                lines: vec![line("Casque", 10_000, 2_000), line("Livre", 2_000, 550)],
+                payments: vec![cash(14_110)],
+            }),
+        )
+        .await
+        .unwrap();
+        let charged: Uuid = out["sale"]["id"].as_str().unwrap().parse().unwrap();
+        let print = |id: Uuid| {
+            let state = state.clone();
+            async move {
+                let Json(printed) = print_ticket(State(state), Path(id), Json(PrintBody::default())).await.unwrap();
+                printed["text"].as_str().unwrap().to_string()
+            }
+        };
+
+        let text = print(charged).await;
+        assert!(text.contains("5,5 %      20,00 €      1,10 €     21,10 €"), "{text}");
+        assert!(text.contains("20 %      100,00 €     20,00 €    120,00 €"), "{text}");
+
+        // The business goes to franchise en base: its new tickets say so, and a copy of the
+        // earlier one still shows the VAT it charged.
+        sqlx::query("UPDATE app_settings SET value = 'false' WHERE key = 'vat.is_subject'").execute(&state.db).await.unwrap();
+        let (_, Json(out)) = checkout(
+            State(state.clone()),
+            Json(CheckoutBody { client_id: None, kind: None, notes: None, lines: vec![line("Livre", 2_000, 0)], payments: vec![cash(2_000)] }),
+        )
+        .await
+        .unwrap();
+        let text = print(out["sale"]["id"].as_str().unwrap().parse().unwrap()).await;
+        assert!(text.contains("TVA non applicable, art. 293 B du CGI."), "{text}");
+        assert!(!text.contains("Base HT"), "{text}");
+        let copy = print(charged).await;
+        assert!(copy.contains("DUPLICATA") && copy.contains("Base HT") && !copy.contains("293 B"), "{copy}");
     }
 
     #[test]
