@@ -11,9 +11,10 @@
 //!    in there with the new password, over the same exchange as joining (`mesh::join`), and the
 //!    PC receives the new secret. It keeps its data, which then flows both ways again.
 //!
-//! The new secret is never sent to anyone who has not proved the new password, and a PC only
-//! accepts it from one that proves it holds that account too. What removal cannot do is take
-//! back what the removed PC already holds.
+//! The new secret is only sent to an administrator who proves a password set since the removal:
+//! the others still sign in, but need a new one before adding or reconnecting a PC, since the
+//! removed PC may know the old. A PC only accepts the secret from one that proves it holds that
+//! account too. What removal cannot do is take back what the removed PC already holds.
 
 use chrono::{DateTime, Utc};
 use rand::RngCore;
@@ -181,11 +182,13 @@ pub async fn remove(state: &SharedState, admin_id: &str, device_id: &str, input:
         .await
         .clone()
         .ok_or_else(|| LocalError::Conflict("Ce poste doit d'abord être reconnecté au réseau.".into()))?;
-    let admin = local_accounts::with_new_password(&state.db, admin_id, &input.new_password).await?;
+    let mut admin = local_accounts::with_new_password(&state.db, admin_id, &input.new_password).await?;
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let secret = hex::encode(bytes);
     let epoch = key_epoch(&state.db).await? + 1;
+    // This password is chosen with the new key, which the removed PC does not get.
+    admin.password_epoch = epoch;
     let now = Utc::now().to_rfc3339();
 
     // All of it or none: a secret changed with the shared files left under the old one would

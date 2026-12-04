@@ -1,6 +1,7 @@
 //! Three PCs of one shop, real HTTP between them: one is removed, the others carry on.
 
 use super::*;
+use crate::local_server::local_accounts::{AccountPatch, AccountView, NewAccount};
 use crate::local_server::mesh::catchup;
 use crate::local_server::shared_folder::{self as shared, Actor};
 use crate::local_server::test_support::shop;
@@ -146,6 +147,68 @@ async fn removal_asks_for_the_password_a_new_one_and_another_pc() {
 
     removal(&s, &s.c).await.unwrap();
     assert!(remove(&s.a, &s.admin, &c, input(NEW_PASSWORD, "encore un autre")).await.is_err(), "already removed");
+}
+
+/// The removed PC holds every password of that day: a second administrator's, which nobody
+/// changed, must not let it back in.
+#[tokio::test]
+async fn another_administrator_needs_a_new_password_before_adding_or_reconnecting_a_pc() {
+    let s = three_pcs().await;
+    let account = |name: &str| NewAccount {
+        username: name.into(),
+        password: PASSWORD.into(),
+        confirm: PASSWORD.into(),
+        role: "admin".into(),
+        full_name: None,
+    };
+    let second = local_accounts::create_account(&s.a, account("dominique")).await.unwrap();
+    removal(&s, &s.c).await.unwrap();
+
+    let flagged = |views: Vec<AccountView>| -> Vec<String> {
+        views.into_iter().filter(|v| v.password_predates_removal).map(|v| v.username).collect()
+    };
+    assert_eq!(flagged(local_accounts::list_views(&s.a.db).await.unwrap()), vec!["dominique"]);
+
+    let new_pc = shop().await;
+    for pc in [&s.c, &s.b] {
+        let refused = reconnect(pc, "dominique", PASSWORD, std::slice::from_ref(&s.peer_a)).await;
+        assert!(matches!(refused, Err(LocalError::PasswordPredatesRemoval)), "{refused:?}");
+    }
+    let refused = join::join_network(&new_pc, "dominique", PASSWORD, std::slice::from_ref(&s.peer_a)).await;
+    assert!(matches!(refused, Err(LocalError::PasswordPredatesRemoval)), "{refused:?}");
+    assert_eq!(key_epoch(&s.c.db).await.unwrap(), 1, "the removed PC got nothing");
+    // A wrong guess still learns nothing about the account.
+    let wrong = reconnect(&s.c, "dominique", "pas le bon", std::slice::from_ref(&s.peer_a)).await;
+    assert!(matches!(wrong, Err(LocalError::InvalidCredentials)), "{wrong:?}");
+
+    // They sign in as before, and choose another password: the same one again is refused.
+    local_accounts::login(&s.a, "dominique", PASSWORD).await.unwrap();
+    let change = |password: &str| AccountPatch { password: Some(password.into()), confirm: Some(password.into()), ..Default::default() };
+    let same = local_accounts::update_account(&s.a, &second.id, &second.id, change(PASSWORD)).await;
+    assert!(matches!(same, Err(LocalError::BadRequest(_))), "{same:?}");
+    let renewed = local_accounts::update_account(&s.a, &second.id, &second.id, change("celui de dominique")).await.unwrap();
+    assert!(!renewed.password_predates_removal);
+
+    reconnect(&s.b, "dominique", "celui de dominique", std::slice::from_ref(&s.peer_a)).await.unwrap();
+    assert_eq!(key_epoch(&s.b.db).await.unwrap(), 2);
+    // The date travels with the account: the PC that came back lets others in by the same rule.
+    assert!(flagged(local_accounts::list_views(&s.b.db).await.unwrap()).is_empty());
+    let peer_b = serve(&s.b).await;
+    join::join_network(&new_pc, "dominique", "celui de dominique", std::slice::from_ref(&peer_b)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_administrator_account_made_after_a_removal_can_add_a_pc_at_once() {
+    let s = three_pcs().await;
+    removal(&s, &s.c).await.unwrap();
+    let made = local_accounts::create_account(
+        &s.a,
+        NewAccount { username: "sacha".into(), password: PASSWORD.into(), confirm: PASSWORD.into(), role: "admin".into(), full_name: None },
+    )
+    .await
+    .unwrap();
+    assert!(!made.password_predates_removal);
+    join::join_network(&shop().await, "sacha", PASSWORD, std::slice::from_ref(&s.peer_a)).await.unwrap();
 }
 
 #[tokio::test]

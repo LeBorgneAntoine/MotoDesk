@@ -45,6 +45,10 @@ pub enum LocalError {
     #[error("Seul un administrateur peut ajouter un poste au réseau : saisissez ici un compte administrateur. Les employés se connecteront ensuite.")]
     AdminRequiredToJoin,
 
+    /// The password was an administrator's, but set before a PC was removed from the network.
+    #[error("Ce mot de passe date d'avant le retrait d'un poste, qui peut le connaître. Changez-le d'abord sur un poste resté connecté (Employés), ou saisissez le compte de l'administrateur qui a retiré ce poste.")]
+    PasswordPredatesRemoval,
+
     #[error("Trop d'essais : réessayez dans une minute.")]
     TooManyAttempts,
 
@@ -106,6 +110,7 @@ impl LocalError {
             LocalError::NetworkExists(_) => (StatusCode::CONFLICT, "network_exists"),
             LocalError::NoNetwork | LocalError::NoPeerAt(_) => (StatusCode::SERVICE_UNAVAILABLE, "no_network"),
             LocalError::AdminRequiredToJoin => (StatusCode::FORBIDDEN, "admin_required"),
+            LocalError::PasswordPredatesRemoval => (StatusCode::PRECONDITION_FAILED, "password_predates_removal"),
             LocalError::TooManyAttempts => (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"),
             LocalError::WrongCompany(_) => (StatusCode::CONFLICT, "company_mismatch"),
             LocalError::CloudRequired => (StatusCode::SERVICE_UNAVAILABLE, "cloud_required"),

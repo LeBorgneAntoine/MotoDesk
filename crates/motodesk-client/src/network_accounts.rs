@@ -24,6 +24,10 @@ pub struct NetworkAccount {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// An administrator whose password is older than the network key (a PC was removed since):
+    /// they need a new one before adding or reconnecting a PC.
+    #[serde(default)]
+    pub password_predates_removal: bool,
 }
 
 impl NetworkAccount {

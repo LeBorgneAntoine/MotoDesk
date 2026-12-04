@@ -24,6 +24,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::local_server::error::{LocalError, LocalResult};
+use crate::local_server::network_devices;
 use crate::local_server::state::SharedState;
 
 pub const MIN_PASSWORD_CHARS: usize = 8;
@@ -68,6 +69,22 @@ pub struct Account {
     pub updated_at: String,
     /// Tombstone: a deleted account stays, so the deletion replicates.
     pub deleted_at: Option<String>,
+    /// The network key in force when the password was set (`network_devices::key_epoch`).
+    #[serde(default = "first_epoch")]
+    pub password_epoch: i64,
+}
+
+/// A network's first key.
+fn first_epoch() -> i64 {
+    1
+}
+
+impl Account {
+    /// An administrator whose password is older than the network key: a PC removed since then may
+    /// know it, so it no longer adds or reconnects a PC. It still signs in.
+    pub fn password_predates_removal(&self, key_epoch: i64) -> bool {
+        self.is_active && matches!(self.role.as_str(), "admin" | "staff") && self.password_epoch < key_epoch
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -176,7 +193,25 @@ pub async fn new_account(
         created_at: now.clone(),
         updated_at: now,
         deleted_at: None,
+        password_epoch: first_epoch(),
     })
+}
+
+/// Give an account another password, dated by the network key in force. One that is older than
+/// the key cannot be set again as it is.
+async fn renew_password(db: &SqlitePool, account: &mut Account, password: &str) -> LocalResult<()> {
+    let epoch = network_devices::key_epoch(db).await?;
+    if account.password_epoch < epoch && verify_password(password.to_string(), account.password_hash.clone()).await {
+        return Err(LocalError::BadRequest(
+            "Choisissez un mot de passe différent de l'ancien : un poste retiré du réseau peut le connaître.".into(),
+        ));
+    }
+    let fresh = new_account(&account.username, password, &account.role, None).await?;
+    account.password_hash = fresh.password_hash;
+    account.kdf_salt = fresh.kdf_salt;
+    account.srp_verifier = fresh.srp_verifier;
+    account.password_epoch = epoch;
+    Ok(())
 }
 
 async fn verify_password(password: String, hash: String) -> bool {
@@ -192,14 +227,14 @@ async fn verify_password(password: String, hash: String) -> bool {
 // ---- Storage and replication --------------------------------------------------------------
 
 const ACCOUNT_COLUMNS: &str = "id, username, password_hash, kdf_salt, srp_verifier, role, full_name, \
-                               is_active, created_at, updated_at, deleted_at";
+                               is_active, created_at, updated_at, deleted_at, password_epoch";
 
 async fn insert_account<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(
     executor: E,
     a: &Account,
 ) -> LocalResult<()> {
     sqlx::query(&format!(
-        "INSERT INTO local_accounts ({ACCOUNT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+        "INSERT INTO local_accounts ({ACCOUNT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
     ))
     .bind(&a.id)
     .bind(&a.username)
@@ -212,6 +247,7 @@ async fn insert_account<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(
     .bind(&a.created_at)
     .bind(&a.updated_at)
     .bind(&a.deleted_at)
+    .bind(a.password_epoch)
     .execute(executor)
     .await?;
     Ok(())
@@ -224,13 +260,13 @@ pub(crate) async fn save_account<'e, E: sqlx::Executor<'e, Database = sqlx::Sqli
     a: &Account,
 ) -> LocalResult<()> {
     sqlx::query(&format!(
-        "INSERT INTO local_accounts ({ACCOUNT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        "INSERT INTO local_accounts ({ACCOUNT_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT(id) DO UPDATE SET
              username = excluded.username, password_hash = excluded.password_hash,
              kdf_salt = excluded.kdf_salt, srp_verifier = excluded.srp_verifier,
              role = excluded.role, full_name = excluded.full_name, is_active = excluded.is_active,
              created_at = excluded.created_at, updated_at = excluded.updated_at,
-             deleted_at = excluded.deleted_at"
+             deleted_at = excluded.deleted_at, password_epoch = excluded.password_epoch"
     ))
     .bind(&a.id)
     .bind(&a.username)
@@ -243,6 +279,7 @@ pub(crate) async fn save_account<'e, E: sqlx::Executor<'e, Database = sqlx::Sqli
     .bind(&a.created_at)
     .bind(&a.updated_at)
     .bind(&a.deleted_at)
+    .bind(a.password_epoch)
     .execute(executor)
     .await?;
     Ok(())
@@ -666,11 +703,14 @@ pub struct AccountView {
     pub is_active: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// This administrator needs a new password before adding or reconnecting a PC.
+    pub password_predates_removal: bool,
 }
 
-impl From<&Account> for AccountView {
-    fn from(a: &Account) -> Self {
+impl AccountView {
+    fn of(a: &Account, key_epoch: i64) -> Self {
         Self {
+            password_predates_removal: a.password_predates_removal(key_epoch),
             id: a.id.clone(),
             username: a.username.clone(),
             full_name: a.full_name.clone(),
@@ -683,11 +723,12 @@ impl From<&Account> for AccountView {
 }
 
 pub async fn list_views(db: &SqlitePool) -> LocalResult<Vec<AccountView>> {
+    let epoch = network_devices::key_epoch(db).await?;
     Ok(all_accounts(db)
         .await?
         .iter()
         .filter(|a| a.deleted_at.is_none())
-        .map(AccountView::from)
+        .map(|a| AccountView::of(a, epoch))
         .collect())
 }
 
@@ -770,9 +811,11 @@ pub async fn create_account(state: &SharedState, input: NewAccount) -> LocalResu
         }));
     }
     let full_name = input.full_name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    let account = new_account(&name, &input.password, &input.role, full_name).await?;
+    let epoch = network_devices::key_epoch(&state.db).await?;
+    let mut account = new_account(&name, &input.password, &input.role, full_name).await?;
+    account.password_epoch = epoch;
     store(state, &account).await?;
-    Ok((&account).into())
+    Ok(AccountView::of(&account, epoch))
 }
 
 pub async fn update_account(
@@ -801,10 +844,7 @@ pub async fn update_account(
     }
     if let Some(password) = &patch.password {
         check_new_password(password, patch.confirm.as_deref().unwrap_or(""))?;
-        let fresh = new_account(&account.username, password, &account.role, None).await?;
-        account.password_hash = fresh.password_hash;
-        account.kdf_salt = fresh.kdf_salt;
-        account.srp_verifier = fresh.srp_verifier;
+        renew_password(&state.db, &mut account, password).await?;
     }
 
     // Do not lock the network out of itself.
@@ -825,7 +865,7 @@ pub async fn update_account(
     if id == actor_id && patch.password.is_some() {
         keep_own_session(&state.db, &account).await?;
     }
-    Ok((&account).into())
+    Ok(AccountView::of(&account, network_devices::key_epoch(&state.db).await?))
 }
 
 /// What the recovery key does to the account it is used on: a new password, active, and an
@@ -840,10 +880,7 @@ pub async fn restore_administrator(
     let mut account = pick(&accounts, username)
         .cloned()
         .ok_or_else(|| LocalError::BadRequest("Aucun compte ne porte cet identifiant.".into()))?;
-    let fresh = new_account(&account.username, password, "admin", None).await?;
-    account.password_hash = fresh.password_hash;
-    account.kdf_salt = fresh.kdf_salt;
-    account.srp_verifier = fresh.srp_verifier;
+    renew_password(&state.db, &mut account, password).await?;
     account.role = "admin".into();
     account.is_active = true;
     account.updated_at = later_than(&account.updated_at);
@@ -877,10 +914,7 @@ pub async fn with_new_password(db: &SqlitePool, id: &str, password: &str) -> Loc
         .into_iter()
         .find(|a| a.id == id)
         .ok_or(LocalError::NotFound)?;
-    let fresh = new_account(&account.username, password, &account.role, None).await?;
-    account.password_hash = fresh.password_hash;
-    account.kdf_salt = fresh.kdf_salt;
-    account.srp_verifier = fresh.srp_verifier;
+    renew_password(db, &mut account, password).await?;
     account.updated_at = later_than(&account.updated_at);
     Ok(account)
 }

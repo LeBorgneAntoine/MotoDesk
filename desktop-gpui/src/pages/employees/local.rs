@@ -18,6 +18,7 @@ use motodesk_ui::*;
 use crate::auth::AuthStore;
 use crate::backend::ApiExt as _;
 use crate::format::{self, humanize_error};
+use crate::notices::NoticesState;
 
 /// Which account the form on screen is for.
 enum Target {
@@ -273,6 +274,8 @@ impl LocalAccounts {
                             cx,
                         );
                         this.load(cx);
+                        // A password to be changed may have just been.
+                        NoticesState::global(cx).update(cx, |notices, cx| notices.recheck(cx));
                     }
                     Err(error) => {
                         if let Some(form) = this.form.as_mut() {
@@ -440,7 +443,7 @@ impl LocalAccounts {
                     col()
                         .gap(m.space_4)
                         .child(Alert::warning().child(
-                            "La clé du réseau change : ce poste ne recevra plus rien, et chaque autre poste devra être reconnecté par un administrateur. Ce qu'il contient déjà ne peut pas être effacé à distance.",
+                            "La clé du réseau change : ce poste ne recevra plus rien, et chaque autre poste devra être reconnecté par un administrateur. Les autres administrateurs devront d'abord changer leur mot de passe pour pouvoir le faire. Ce qu'il contient déjà ne peut pas être effacé à distance.",
                         ))
                         .children(form.error.clone().map(|e| Alert::danger().child(e)))
                         .child(FormField::new("Votre mot de passe actuel").required().child(Input::new(&form.password)))
@@ -501,6 +504,8 @@ impl LocalAccounts {
                         close_modal(window, cx);
                         toast::success("Poste retiré. Reconnectez maintenant les autres postes.", window, cx);
                         this.load_devices(cx);
+                        // The other administrators now show as needing a new password.
+                        this.load(cx);
                     }
                     Err(error) => {
                         if let Some(form) = this.removal.as_mut() {
@@ -566,7 +571,7 @@ impl LocalAccounts {
         let page = cx.entity();
         let table = DataTable::new(
             "network-accounts",
-            vec![Column::new("Compte").flex(2.), Column::new("Rôle").fixed(px(200.)), Column::new("").fixed(px(120.)).right()],
+            vec![Column::new("Compte").flex(2.), Column::new("Rôle").fixed(px(320.)), Column::new("").fixed(px(120.)).right()],
             rows.len(),
             move |ix, column, _, _| {
                 let account = &rows[ix];
@@ -590,6 +595,9 @@ impl LocalAccounts {
                             Tag::new("Employé").status(Status::Muted)
                         })
                         .when(!account.is_active, |this| this.child(Tag::new("Désactivé").status(Status::Muted)))
+                        .when(account.password_predates_removal, |this| {
+                            this.child(Tag::new("Mot de passe à changer").status(Status::Warning))
+                        })
                         .into_any_element(),
                     _ => {
                         let (for_password, for_toggle, for_delete) = (page.clone(), page.clone(), page.clone());
@@ -645,7 +653,7 @@ impl LocalAccounts {
             .flush();
         let card = match self.removed_name.clone() {
             Some(name) => card.child(div().p(m.space_4).child(Alert::warning().title(format!("{name} a été retiré")).child(
-                "Sur chaque autre poste, un administrateur doit cliquer « Reconnecter ce poste » avec le nouveau mot de passe. Le poste retiré garde les données qu'il avait et les empreintes des mots de passe : changez aussi ceux des autres comptes.",
+                "Sur chaque autre poste, cliquez « Reconnecter ce poste » avec votre nouveau mot de passe ; un autre administrateur doit d'abord changer le sien. Le poste retiré garde les données qu'il avait et les empreintes des mots de passe : changez aussi ceux des employés.",
             ))),
             None => card,
         };

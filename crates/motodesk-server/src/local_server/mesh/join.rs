@@ -272,6 +272,10 @@ pub async fn finish(state: &SharedState, req: JoinFinish) -> LocalResult<JoinFin
     if !matches!(account.role.as_str(), "admin" | "staff") {
         return Err(LocalError::AdminRequiredToJoin);
     }
+    // A PC removed since this password was chosen may know it, and would come back with it.
+    if account.password_predates_removal(network_devices::key_epoch(&state.db).await?) {
+        return Err(LocalError::PasswordPredatesRemoval);
+    }
 
     let company_id = state
         .company_id
@@ -321,6 +325,8 @@ pub(crate) enum Attempt {
     BadCredentials,
     /// Accepted the password of an account that may not add a PC.
     NotAnAdmin,
+    /// Accepted an administrator's password that is older than the network key.
+    OldPassword,
     /// Sent something that does not hold together.
     Protocol,
     Locked,
@@ -391,6 +397,7 @@ pub(crate) async fn join_via(
         200 => {}
         401 => return Err(Attempt::BadCredentials),
         403 => return Err(Attempt::NotAnAdmin),
+        412 => return Err(Attempt::OldPassword),
         429 => return Err(Attempt::Locked),
         _ => return Err(Attempt::Protocol),
     }
@@ -409,6 +416,7 @@ pub(crate) struct Refusals {
     wrong_password: bool,
     locked: bool,
     not_admin: bool,
+    old_password: bool,
 }
 
 impl Refusals {
@@ -416,6 +424,7 @@ impl Refusals {
         match why {
             Attempt::BadCredentials => self.wrong_password = true,
             Attempt::NotAnAdmin => self.not_admin = true,
+            Attempt::OldPassword => self.old_password = true,
             Attempt::Locked => self.locked = true,
             other => tracing::debug!(why = ?other, "join attempt did not work"),
         }
@@ -425,6 +434,8 @@ impl Refusals {
         // A PC that took the password says more than one still holding an older one.
         if self.not_admin {
             LocalError::AdminRequiredToJoin
+        } else if self.old_password {
+            LocalError::PasswordPredatesRemoval
         } else if self.wrong_password {
             LocalError::InvalidCredentials
         } else if self.locked {
