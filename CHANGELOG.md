@@ -9,6 +9,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - **Nouvelle interface, native.** L'application n'est plus une page web dans une fenêtre : son interface est écrite en Rust (GPUI), plus rapide à ouvrir et à l'usage. Les écrans, les données, le journal fiscal et la synchronisation sont les mêmes ; les réglages de chaque poste (caisse, assistant) sont repris.
 - Imprimer un document ou la clé de récupération ouvre désormais un PDF dans le lecteur du poste, d'où l'impression se lance. La trace au journal et la mention DUPLICATA sont inchangées.
 - Les menus de chaque écran sont dans la barre de titre, avec leurs raccourcis.
+- Premier démarrage : un poste neuf s'ouvre sur la création du réseau de l'atelier, sans compte ni connexion internet, avec de là les liens pour rejoindre un réseau existant ou restaurer une sauvegarde. Les comptes en ligne restent à un interrupteur.
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
