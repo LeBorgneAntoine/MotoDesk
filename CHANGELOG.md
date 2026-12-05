@@ -13,6 +13,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
+- « Aide » › « Licences des composants libres » : les licences de tout ce avec quoi Motodesk est construit (bibliothèques, police, icônes) accompagnent désormais l'application.
 - Clients professionnels : une fiche peut porter la raison sociale, le SIREN ou SIRET, le numéro de TVA et un contact ; la facture et le devis livrés les impriment.
 - Catégories de véhicules modifiables : dans Parc VN/VO, un administrateur ajoute, renomme et choisit l'icône de chaque catégorie (Moto, Vélo et Électrique au départ) ; les fiches véhicule et produit proposent la même liste. Une roue remplace la voiture comme icône des véhicules.
 - Assistant : posez une question sur l'atelier (« les clients qui ont payé plus de 300 € ce mois-ci ») et le canevas affiche indicateurs et tableau, remplis depuis vos données (clients, paiements, ventes). Avant le premier message, un administrateur choisit ce qui peut être envoyé : en mode protégé, noms et coordonnées sont remplacés par des repères et restent sur le poste. Sous chaque réponse, « Ce qui a été envoyé » et son coût ; une réponse en cours s'arrête d'un bouton.

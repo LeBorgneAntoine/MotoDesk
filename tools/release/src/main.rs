@@ -4,6 +4,7 @@
 //! motodesk-release notes <version> <CHANGELOG.md> <notes.md>
 //! motodesk-release sign <installer.exe> <version>
 //! motodesk-release manifest <version> <installer.exe> <owner/repository> <notes.md> <latest.json>
+//! motodesk-release licences <THIRD-PARTY-LICENSES.txt>
 //! ```
 //!
 //! - `notes` cuts the section of that version out of the changelog: what users read before
@@ -15,6 +16,10 @@
 //! - `manifest` writes `latest.json`, the file installed copies read to learn that a newer
 //!   version exists. It needs no protection of its own: the worst a tampered manifest can do is
 //!   make an update fail.
+//! - `licences`, run from the workspace's folder, writes the licences of the application's
+//!   dependencies: the text it carries (see `licences.rs`).
+
+mod licences;
 
 use std::io::Cursor;
 use std::path::Path;
@@ -155,8 +160,13 @@ fn run(arguments: &[String]) -> Outcome<String> {
             write(out, &manifest(version, &file_name(installer)?, &signature, repository, &read_text(notes)?, &published)?)?;
             Ok(format!("wrote {out} for {version}"))
         }
+        ["licences", out] => {
+            write(out, &licences::notices(Path::new("."))?)?;
+            Ok(format!("wrote {out}: the licences of what the application is built with"))
+        }
         _ => Err("usage:\n  motodesk-release notes <version> <CHANGELOG.md> <notes.md>\n  motodesk-release sign <installer> <version>\n  \
-                  motodesk-release manifest <version> <installer> <owner/repository> <notes.md> <latest.json>"
+                  motodesk-release manifest <version> <installer> <owner/repository> <notes.md> <latest.json>\n  \
+                  motodesk-release licences <THIRD-PARTY-LICENSES.txt>"
             .into()),
     }
 }

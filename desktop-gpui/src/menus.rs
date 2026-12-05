@@ -7,8 +7,13 @@
 use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
+use crate::printing;
 use crate::router::{self, Router};
 use crate::updates::VERSION;
+
+/// The licences of what Motodesk is built with. Written by `motodesk-release licences`, whose
+/// tests refuse a text that no longer matches the dependencies.
+const LICENCES: &str = include_str!("../THIRD-PARTY-LICENSES.txt");
 
 /// An entry that runs `run` on `page`. Nothing happens once the page is gone.
 pub fn on<V: 'static>(page: &Entity<V>, run: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
@@ -84,8 +89,17 @@ Chaque écran rappelle ses propres raccourcis dans ses menus, en haut de la fen�
 fn about() -> String {
     format!(
         "Motodesk {VERSION} — gestion des ateliers et concessions de véhicules. Fonctionne hors ligne ; le réseau local et la synchronisation en ligne sont facultatifs.\n\n\
-         Les factures, avoirs et tickets validés sont chaînés et signés dans un journal fiscal."
+         Les factures, avoirs et tickets validés sont chaînés et signés dans un journal fiscal.\n\n\
+         Motodesk est construit avec des composants libres : « Aide » › « Licences des composants libres »."
     )
+}
+
+/// Hand the licences to the program this PC reads text files with: far too long for a window.
+fn open_licences(window: &mut Window, cx: &mut App) {
+    match printing::write_text("Motodesk - licences des composants libres", LICENCES) {
+        Ok(path) => printing::open(&path, cx),
+        Err(_) => toast::error("Impossible d'ouvrir le texte des licences.", window, cx),
+    }
 }
 
 /// One of the help windows: a title and a few lines.
@@ -114,6 +128,7 @@ pub fn help() -> MenuGroup {
                 .icon(IconName::Keyboard)
                 .shortcut("Ctrl+/"),
             MenuEntry::separator(),
+            MenuEntry::new("Licences des composants libres", open_licences).icon(IconName::FileText),
             MenuEntry::new("À propos de Motodesk…", |window, cx| open_help("À propos de Motodesk", about(), window, cx)).icon(IconName::Info),
         ],
     )
@@ -121,13 +136,21 @@ pub fn help() -> MenuGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{SCREENS, SHORTCUTS, about};
+    use super::{LICENCES, SCREENS, SHORTCUTS, about};
 
     /// A screen added or renamed in the rail has its line in the help.
     #[test]
     fn the_help_has_a_line_for_every_screen() {
         for (_, label, _, _) in crate::shell::MODULES {
             assert!(SCREENS.contains(&format!("**{label}**")), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_app_carries_the_licences_of_its_components() {
+        // That the list is complete and current is checked where it is written (tools/release).
+        for part in ["Composants libres", "Police Inter", "LICENSE-LUCIDE", "Textes de référence"] {
+            assert!(LICENCES.to_lowercase().contains(&part.to_lowercase()), "{part}");
         }
     }
 

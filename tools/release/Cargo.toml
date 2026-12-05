@@ -2,7 +2,7 @@
 name = "motodesk-release"
 version = "0.1.0"
 edition = "2021"
-description = "What a release of Motodesk needs besides the installer: its signature, its notes and the update manifest"
+description = "What a release of Motodesk needs besides the installer: its signature, its notes, the update manifest and the licences it carries"
 publish = false
 
 [dependencies]
