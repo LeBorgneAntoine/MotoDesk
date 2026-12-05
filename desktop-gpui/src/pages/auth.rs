@@ -1,7 +1,8 @@
 //! The way into the application: sign in or sign up, online or on the local network.
 //!
 //! One card shows one of four forms. The tabs choose between signing in and signing up; the
-//! switch under the card chooses between an online account and a local one.
+//! switch under the card chooses between an online account and a local one. A PC with nothing
+//! set up opens on creating the shop's local network.
 //!
 //! Two ways back in hang from the local sign-in: the recovery key when a password is lost,
 //! and a backup file on a PC with nothing set up.
@@ -28,8 +29,15 @@ enum Way {
     Register,
 }
 
+/// The tab shown until one is clicked: a PC with nothing set up starts, on the local side, by
+/// creating the shop's network.
+fn first_way(mode: AccessMode, state: LocalState) -> Way {
+    if mode == AccessMode::Local && state == LocalState::Setup { Way::Register } else { Way::Login }
+}
+
 pub struct AuthPage {
-    way: Way,
+    /// The tab the user clicked; before that, [`first_way`] decides.
+    chosen_way: Option<Way>,
     submitting: bool,
     error: Option<SharedString>,
     /// Another network was seen on the LAN while creating one: ask before making a second.
@@ -94,7 +102,7 @@ impl AuthPage {
         let secret = |window: &mut Window, cx: &mut Context<Self>| TextModel::builder().password().build(window, cx);
 
         let mut page = Self {
-            way: Way::Login,
+            chosen_way: None,
             submitting: false,
             error: None,
             network_seen: false,
@@ -173,8 +181,13 @@ impl AuthPage {
         page
     }
 
+    fn way(&self, cx: &App) -> Way {
+        let auth = AuthStore::global(cx).read(cx);
+        self.chosen_way.unwrap_or_else(|| first_way(auth.access_mode, auth.local_state()))
+    }
+
     fn set_way(&mut self, way: Way, cx: &mut Context<Self>) {
-        self.way = way;
+        self.chosen_way = Some(way);
         self.error = None;
         cx.notify();
     }
@@ -190,9 +203,10 @@ impl AuthPage {
             return;
         }
         let mode = AuthStore::global(cx).read(cx).access_mode;
+        let way = self.way(cx);
         self.error = None;
 
-        match (mode, self.way) {
+        match (mode, way) {
             (AccessMode::Local, Way::Login) => {
                 let (username, password) = (self.username.text(cx), self.local_password.text(cx));
                 if username.trim().is_empty() || password.is_empty() {
@@ -262,6 +276,8 @@ impl AuthPage {
                     for secret in [&this.password, &this.local_password, &this.new_password, &this.new_confirm, &this.new_local_password, &this.new_local_confirm] {
                         secret.clear(window, cx);
                     }
+                    // Back here later, after a sign-out, the tab is chosen afresh.
+                    this.chosen_way = None;
                     AuthStore::global(cx).update(cx, |auth, cx| auth.adopt(session, cx));
                 }
                 Err(error) => {
@@ -517,6 +533,19 @@ impl AuthPage {
             .child(self.submit_button("Créer le compte", cx))
     }
 
+    fn restore_link(cx: &mut Context<Self>) -> Div {
+        row().child(
+            Button::new("to-restore").link().small().label("Restaurer une sauvegarde").on_click(cx.listener(|this, _, window, cx| this.open_restore(window, cx))),
+        )
+    }
+
+    /// A backup waits for the next start: nothing else is worth doing here.
+    fn restore_ready(cx: &App) -> Alert {
+        Alert::success().title("Sauvegarde prête").child("Motodesk doit redémarrer pour la mettre en place.").child(
+            row().mt(cx.ui().m.space_1).child(Button::new("restore-restart-page").primary().small().label("Redémarrer").on_click(|_, _, cx| crate::app::restart(cx))),
+        )
+    }
+
     fn local_login(&self, state: LocalState, cx: &mut Context<Self>) -> Div {
         let m = cx.ui().m;
         let joining = state == LocalState::Setup;
@@ -532,12 +561,7 @@ impl AuthPage {
             LocalState::Tied => {
                 form.child(Alert::info().child("Ce poste est déjà lié à une entreprise en ligne : repassez sur « En ligne »."))
             }
-            // A backup waits for the next start: nothing else is worth doing here.
-            _ if self.restore_queued => form.child(
-                Alert::success().title("Sauvegarde prête").child("Motodesk doit redémarrer pour la mettre en place.").child(
-                    row().mt(m.space_1).child(Button::new("restore-restart-page").primary().small().label("Redémarrer").on_click(|_, _, cx| crate::app::restart(cx))),
-                ),
-            ),
+            _ if self.restore_queued => form.child(Self::restore_ready(cx)),
             _ => form
                 .children(self.error.clone().map(|e| Alert::danger().child(e)))
                 .child(FormField::new("Identifiant").required().child(Input::new(&self.username)))
@@ -570,14 +594,10 @@ impl AuthPage {
                         Button::new("to-recover").link().small().label("Mot de passe perdu ?").on_click(cx.listener(|this, _, window, cx| this.open_recover(window, cx))),
                     ))
                 })
-                .when(joining, |this| {
-                    this.child(row().child(
-                        Button::new("to-restore").link().small().label("Restaurer une sauvegarde").on_click(cx.listener(|this, _, window, cx| this.open_restore(window, cx))),
-                    ))
-                })
+                .when(joining, |this| this.child(Self::restore_link(cx)))
                 .when(joining, |this| {
                     this.child(
-                        row().gap(m.space_2).fs(m.fs_sm).child("Pas encore de réseau dans cet atelier ?").child(
+                        row().flex_wrap().gap(m.space_2).fs(m.fs_sm).child("Pas encore de réseau dans cet atelier ?").child(
                             Button::new("to-create").link().small().label("Créer le réseau local").on_click(
                                 cx.listener(|this, _, _, cx| this.set_way(Way::Register, cx)),
                             ),
@@ -608,6 +628,7 @@ impl AuthPage {
             LocalState::Tied => {
                 form.child(Alert::info().child("Ce poste est déjà lié à une entreprise en ligne : repassez sur « En ligne »."))
             }
+            _ if self.restore_queued => form.child(Self::restore_ready(cx)),
             _ => {
                 let this = cx.entity();
                 form.children(self.error.clone().map(|e| Alert::danger().child(e)))
@@ -637,6 +658,16 @@ impl AuthPage {
                         )
                     })
                     .child(self.submit_button("Créer le réseau", cx))
+                    // What else a new PC may be there for: this is the first screen it shows.
+                    .when(state == LocalState::Setup, |form| {
+                        form.child(Self::restore_link(cx)).child(
+                            row().gap(m.space_2).fs(m.fs_sm).child("Un réseau existe déjà dans l'atelier ?").child(
+                                Button::new("to-join").link().small().label("Rejoindre le réseau").on_click(
+                                    cx.listener(|this, _, _, cx| this.set_way(Way::Login, cx)),
+                                ),
+                            ),
+                        )
+                    })
             }
         }
     }
@@ -652,8 +683,9 @@ impl Render for AuthPage {
             (auth.access_mode, auth.local_state(), auth.local_offered())
         };
         let local = mode == AccessMode::Local;
+        let way = self.way(cx);
 
-        let form = match (mode, self.way) {
+        let form = match (mode, way) {
             (AccessMode::Online, Way::Login) => self.online_login(cx),
             (AccessMode::Online, Way::Register) => self.online_register(cx),
             (AccessMode::Local, Way::Login) => self.local_login(state, cx),
@@ -662,7 +694,7 @@ impl Render for AuthPage {
 
         let tabs = cx.entity();
         let card = col()
-            .w(px(if self.way == Way::Register { 440. } else { 380. }))
+            .w(px(if way == Way::Register { 440. } else { 380. }))
             .p(m.space_6)
             .gap(m.space_4)
             .bg(c.bg_surface)
@@ -672,7 +704,7 @@ impl Render for AuthPage {
                 Tabs::new(
                     "auth-tabs",
                     vec![TabItem::new("login", "Connexion"), TabItem::new("register", "Inscription")],
-                    if self.way == Way::Login { "login" } else { "register" },
+                    if way == Way::Login { "login" } else { "register" },
                 )
                 .small()
                 .on_change(move |id, _, cx| {
@@ -765,7 +797,19 @@ impl Render for AuthPage {
 mod tests {
     use std::path::Path;
 
-    use super::{looks_like_a_backup, recover_problem};
+    use motodesk_client::local_account::{AccessMode, LocalState};
+
+    use super::{Way, first_way, looks_like_a_backup, recover_problem};
+
+    #[test]
+    fn a_pc_with_nothing_set_up_starts_by_creating_the_network() {
+        assert_eq!(first_way(AccessMode::Local, LocalState::Setup), Way::Register);
+        // Switched to the online side, or on a PC already set up, it is the sign-in.
+        assert_eq!(first_way(AccessMode::Online, LocalState::Setup), Way::Login);
+        assert_eq!(first_way(AccessMode::Local, LocalState::SignIn), Way::Login);
+        assert_eq!(first_way(AccessMode::Online, LocalState::Online), Way::Login);
+        assert_eq!(first_way(AccessMode::Online, LocalState::Unknown), Way::Login);
+    }
 
     #[test]
     fn a_lost_password_needs_the_key_the_account_and_a_password_typed_twice() {

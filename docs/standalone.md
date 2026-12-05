@@ -6,7 +6,7 @@ Motodesk fonctionne de trois façons, qui se combinent :
 - **Un réseau local** : les postes d'un atelier forment un maillage et partagent les mêmes données et les mêmes comptes, **sans aucun serveur**.
 - **En ligne** : un cloud relie les sites et sauvegarde les données.
 
-L'écran d'accès a deux onglets, **Connexion** et **Inscription**, et un interrupteur sous la carte, **En ligne ⇄ Local**. En ligne, ce sont les comptes du cloud. En local, ce sont les comptes **du réseau de l'atelier**.
+L'écran d'accès a deux onglets, **Connexion** et **Inscription**, et un interrupteur sous la carte, **En ligne ⇄ Local**. En ligne, ce sont les comptes du cloud. En local, ce sont les comptes **du réseau de l'atelier**. Un poste neuf s'ouvre sur **Inscription › Local**, avec de là un lien pour rejoindre un réseau existant et un autre pour restaurer une sauvegarde ; un poste réglé s'ouvre sur sa connexion.
 
 ## Parcours
 

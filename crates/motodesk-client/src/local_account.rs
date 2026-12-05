@@ -138,9 +138,10 @@ pub fn local_offered(status: Option<LocalStatus>) -> bool {
     matches!(local_state(status), LocalState::Unknown | LocalState::Setup | LocalState::SignIn)
 }
 
-/// The side to start on: a PC that runs without a cloud opens on its own sign-in.
+/// The side to start on. The local one for a PC that runs without a cloud, and for one with
+/// nothing set up: it needs neither an account elsewhere nor a connection to begin.
 pub fn initial_access_mode(status: Option<LocalStatus>) -> AccessMode {
-    if local_state(status) == LocalState::SignIn {
+    if matches!(local_state(status), LocalState::SignIn | LocalState::Setup) {
         AccessMode::Local
     } else {
         AccessMode::Online
@@ -199,10 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn starts_on_the_local_side_only_for_an_installation_that_runs_without_a_cloud() {
+    fn starts_on_the_local_side_unless_the_pc_is_tied_to_a_cloud() {
         assert_eq!(initial_access_mode(status(true, true, false)), AccessMode::Local);
-        assert_eq!(initial_access_mode(status(false, false, true)), AccessMode::Online);
+        assert_eq!(initial_access_mode(status(false, false, true)), AccessMode::Local); // a fresh PC
         assert_eq!(initial_access_mode(status(false, true, false)), AccessMode::Online);
+        assert_eq!(initial_access_mode(status(false, false, false)), AccessMode::Online);
         assert_eq!(initial_access_mode(None), AccessMode::Online);
     }
 }

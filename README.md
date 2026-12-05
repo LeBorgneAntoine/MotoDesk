@@ -34,7 +34,7 @@ Motodesk remplace les outils séparés d'un magasin de deux-roues (fichier clien
 Trois principes guident sa conception :
 
 - **Hors ligne d'abord.** Chaque poste embarque sa propre base et son propre serveur local. Le magasin vend et répare même sans internet ; la synchronisation rattrape ensuite le retard.
-- **Seul, en réseau ou en ligne.** Motodesk démarre sans aucun serveur (interrupteur *Local* de l'écran d'accès : un identifiant et un mot de passe créent le réseau de l'atelier), et peut être mis en ligne plus tard, sans ressaisie, depuis *Paramètres › Synchronisation*.
+- **Seul, en réseau ou en ligne.** Motodesk démarre sans aucun serveur (sur un poste neuf, l'écran d'accès demande un identifiant et un mot de passe, qui créent le réseau de l'atelier), et peut être mis en ligne plus tard, sans ressaisie, depuis *Paramètres › Synchronisation*.
 - **Une caisse conçue pour le contrôle fiscal.** Les ventes sont écrites dans un journal infalsifiable (chaîné par empreintes et signé), conformément aux exigences françaises sur les logiciels de caisse.
 - **Des données qui appartiennent au magasin.** Sauvegarde chiffrée sur un simple fichier, restauration sur un nouveau poste, reprise depuis un ancien logiciel de gestion.
 
@@ -126,7 +126,7 @@ Le journal d'un historique repris depuis un ancien logiciel n'est **pas** recons
 cargo run -p motodesk-gpui
 ```
 
-L'application démarre **sans aucun serveur**. À l'écran d'accès, l'interrupteur **Local** permet de créer le réseau de l'atelier à partir d'un identifiant et d'un mot de passe ([détails et état d'avancement](docs/standalone.md)). Pour essayer les comptes en ligne, il faut un serveur cloud (projet séparé) dont l'adresse se règle avec `MOTODESK_CLOUD_URL`.
+L'application démarre **sans aucun serveur**. Sur un poste neuf, l'écran d'accès propose de créer le réseau de l'atelier à partir d'un identifiant et d'un mot de passe ([détails et état d'avancement](docs/standalone.md)). Pour essayer les comptes en ligne, il faut un serveur cloud (projet séparé) dont l'adresse se règle avec `MOTODESK_CLOUD_URL`.
 
 ### Lancer une seconde instance isolée
 
