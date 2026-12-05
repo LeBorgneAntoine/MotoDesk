@@ -44,7 +44,7 @@ use crate::updates::UpdateState;
 const SYNC_POLL: Duration = Duration::from_secs(60);
 
 /// (id, label, icon, administrators only), in the order of the rail.
-const MODULES: [(&str, &str, IconName, bool); 13] = [
+pub(crate) const MODULES: [(&str, &str, IconName, bool); 13] = [
     ("dashboard", "Tableau de bord", IconName::LayoutDashboard, false),
     ("assistant", "Assistant", IconName::Sparkles, false),
     ("clients", "Clients & Véhicules", IconName::Users, false),

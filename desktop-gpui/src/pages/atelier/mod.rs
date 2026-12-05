@@ -444,10 +444,7 @@ impl AtelierPage {
 
     fn ask_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let page = cx.entity();
-        Confirm::new(
-            "Supprimer cet ordre ?",
-            "L'ordre disparaît de l'atelier. L'historique Motogest importé reste en base s'il a un identifiant d'origine.",
-        )
+        Confirm::new("Supprimer cet ordre ?", "L'ordre disparaît de l'atelier.")
         .confirm_label("Supprimer")
         .danger()
         .open(window, cx, move |window, cx| {
