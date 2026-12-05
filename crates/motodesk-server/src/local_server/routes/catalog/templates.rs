@@ -14,12 +14,14 @@ use uuid::Uuid;
 
 use super::bool_to_int;
 use crate::local_server::error::{LocalError, LocalResult};
+use crate::local_server::mesh;
 use crate::local_server::state::SharedState;
 use crate::local_server::sync_log;
 
 pub fn templates_router() -> Router<SharedState> {
     Router::new()
         .route("/", get(templates_list).post(templates_create))
+        .route("/starters", post(templates_starters))
         .route(
             "/:id",
             get(templates_get)
@@ -191,6 +193,64 @@ async fn templates_create(
     tx.commit().await?;
     state.notify_sync();
     Ok((StatusCode::CREATED, Json(payload)))
+}
+
+/// A layout shipped with the app, as the interface hands it over: it draws them, this service
+/// only keeps them. Its id is the same on every PC.
+#[derive(Debug, Deserialize)]
+struct Starter {
+    id: Uuid,
+    name: String,
+    kind: String,
+    schema: Value,
+    /// To be the default of its kind, when the library has none.
+    make_default: bool,
+}
+
+/// When a starter template was written and last changed, until somebody changes it: before
+/// anything a PC could have done to it, so that whatever the network did to it stands.
+const AS_SHIPPED: &str = "1970-01-01T00:00:00+00:00";
+
+/// Give the library the starter templates it has never held. One that was deleted, archived or
+/// changed is left as the shop made it, and so is one already there under the same name.
+///
+/// Unlike every other write, these rows are not announced: each PC makes the same ones for
+/// itself, under the same ids. Announced, the untouched copy of a PC that has just joined would
+/// be laid over what the network had made of it. What is later done to one is announced like any
+/// change; a deletion that arrived before the row did has been waiting, and is applied now.
+async fn templates_starters(
+    State(state): State<SharedState>,
+    Json(starters): Json<Vec<Starter>>,
+) -> LocalResult<Json<Value>> {
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut added = 0;
+    for starter in &starters {
+        added += sqlx::query(
+            r#"INSERT INTO doc_templates (
+                id, name, kind, page_size, orientation, schema,
+                is_default, is_archived, created_at, updated_at, row_version, field_meta
+            )
+            SELECT $1, $2, $3, 'A4', 'portrait', $4,
+                   $5 AND NOT EXISTS (SELECT 1 FROM doc_templates
+                       WHERE kind = $3 AND is_default = 1 AND is_archived = 0 AND deleted_at IS NULL),
+                   0, $6, $6, 1, '{}'
+             WHERE NOT EXISTS (SELECT 1 FROM doc_templates WHERE id = $1 OR (name = $2 AND kind = $3))"#,
+        )
+        .bind(starter.id.to_string())
+        .bind(&starter.name)
+        .bind(&starter.kind)
+        .bind(starter.schema.to_string())
+        .bind(i64::from(starter.make_default))
+        .bind(AS_SHIPPED)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    if added > 0 {
+        mesh::apply_waiting(&mut tx).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "added": added })))
 }
 
 async fn templates_patch(

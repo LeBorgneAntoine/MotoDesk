@@ -2,7 +2,11 @@
 //! sheet and a product sheet.
 //!
 //! They are templates like any other, so a shop prints a complete document from the first day
-//! and then duplicates or adjusts one rather than starting from a blank page.
+//! and then duplicates or adjusts one rather than starting from a blank page. A new shop is
+//! given them without asking ([`provide`]); one it removed comes back only if it asks
+//! ([`install_missing`]).
+
+use serde::{Deserialize, Serialize};
 
 use super::schema::{Align, Element, Format, Kind, Layout, Page, RectEl, TableColumn, TableEl, TextEl, Weight};
 use super::{create, list, set_default, ListQuery, Orientation, TemplateInput, TemplateKind, TemplateSummary};
@@ -17,6 +21,9 @@ const RULE: &str = "#d0d5db";
 const WHITE: &str = "#ffffff";
 
 pub struct Starter {
+    /// What [`provide`] files it under, the same on every PC. Never to be changed or reused: it
+    /// is how a starter the shop deleted is known not to be wanted.
+    pub id: &'static str,
     pub name: &'static str,
     pub kind: TemplateKind,
     /// Becomes the default of its kind when that kind has none yet.
@@ -25,12 +32,43 @@ pub struct Starter {
 }
 
 pub const CATALOG: [Starter; 5] = [
-    Starter { name: "Facture atelier", kind: TemplateKind::Facture, make_default: true, build: || commercial(Variant::Invoice) },
-    Starter { name: "Devis atelier", kind: TemplateKind::Devis, make_default: true, build: || commercial(Variant::Quote) },
-    Starter { name: "Bon de livraison", kind: TemplateKind::BonLivraison, make_default: true, build: || commercial(Variant::Delivery) },
-    Starter { name: "Fiche client", kind: TemplateKind::Autre, make_default: true, build: client_sheet },
-    Starter { name: "Fiche produit", kind: TemplateKind::Autre, make_default: false, build: product_sheet },
+    Starter { id: "5ca1ab1e-0000-4000-8000-000000000001", name: "Facture atelier", kind: TemplateKind::Facture, make_default: true, build: || commercial(Variant::Invoice) },
+    Starter { id: "5ca1ab1e-0000-4000-8000-000000000002", name: "Devis atelier", kind: TemplateKind::Devis, make_default: true, build: || commercial(Variant::Quote) },
+    Starter { id: "5ca1ab1e-0000-4000-8000-000000000003", name: "Bon de livraison", kind: TemplateKind::BonLivraison, make_default: true, build: || commercial(Variant::Delivery) },
+    Starter { id: "5ca1ab1e-0000-4000-8000-000000000004", name: "Fiche client", kind: TemplateKind::Autre, make_default: true, build: client_sheet },
+    Starter { id: "5ca1ab1e-0000-4000-8000-000000000005", name: "Fiche produit", kind: TemplateKind::Autre, make_default: false, build: product_sheet },
 ];
+
+/// Whether nobody has changed a template since [`provide`] wrote it: its date is then none.
+pub fn is_as_shipped(updated_at: &str) -> bool {
+    updated_at.starts_with("1970-01-01")
+}
+
+#[derive(Serialize)]
+struct Provided {
+    id: &'static str,
+    name: &'static str,
+    kind: TemplateKind,
+    schema: Layout,
+    make_default: bool,
+}
+
+#[derive(Deserialize)]
+struct Added {
+    added: usize,
+}
+
+/// Give the shop the starters its library has never held: what makes a new shop print without
+/// anybody asking for them. One the shop deleted or archived stays so, and every PC of a network
+/// gives itself the same templates, not copies of its own. Answers how many were added.
+pub async fn provide(client: &Client) -> ApiResult<usize> {
+    let shipped: Vec<Provided> = CATALOG
+        .iter()
+        .map(|starter| Provided { id: starter.id, name: starter.name, kind: starter.kind, schema: (starter.build)(), make_default: starter.make_default })
+        .collect();
+    let answer: Added = client.post("/api/templates/starters", &shipped).await?;
+    Ok(answer.added)
+}
 
 /// The layout a new template of this kind starts from.
 pub fn starter_layout(kind: TemplateKind) -> Layout {
@@ -43,8 +81,9 @@ pub fn missing(existing: &[TemplateSummary]) -> Vec<&'static Starter> {
     CATALOG.iter().filter(|starter| !existing.iter().any(|row| row.name == starter.name && row.kind == starter.kind)).collect()
 }
 
-/// Create every starter the library does not have, archived templates included in « has ».
-/// Answers how many were created. Templates that are already there are left alone.
+/// Create every starter the library does not have, deleted ones included, because the shop asks
+/// for them; archived templates count as « has ». Answers how many were created. Templates that
+/// are already there are left alone.
 pub async fn install_missing(client: &Client) -> ApiResult<usize> {
     let existing = list(client, &ListQuery { kind: None, include_archived: true }).await?;
     let mut with_default: Vec<TemplateKind> = existing.iter().filter(|row| row.is_default && !row.is_archived).map(|row| row.kind).collect();
@@ -410,6 +449,14 @@ mod tests {
         assert!(has(TemplateKind::BonLivraison, "delivery_sign") && !has(TemplateKind::Facture, "invoice_sign"));
         // « Autre » starts from the customer sheet, which lists the vehicles.
         assert!(starter_layout(TemplateKind::Autre).element("cli_vehicles").is_some());
+    }
+
+    #[test]
+    fn each_starter_has_an_identifier_of_its_own() {
+        let ids: HashSet<&str> = CATALOG.iter().map(|starter| starter.id).collect();
+        assert_eq!(ids.len(), CATALOG.len());
+        // The service reads them as UUIDs.
+        assert!(ids.iter().all(|id| id.len() == 36 && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit())));
     }
 
     #[test]
