@@ -111,6 +111,86 @@ async fn a_new_shop_is_given_the_starter_templates_once() {
     assert_eq!(starters::install_missing(&api).await.unwrap(), 0);
 }
 
+/// Nobody has to open « Modèles » first: the first document printed finds its layout.
+#[tokio::test]
+async fn a_new_shop_prints_without_having_opened_the_library() {
+    let api = shop().await;
+    let quote = sales::create(&api, &SaleInput { status: DraftStatus::Quote, lines: one_line("Pneu arriere"), ..Default::default() }).await.unwrap();
+    let printed = print::prepare(&api, &quote.id).await.expect("a quote prints on the first day").finish(&api).await.unwrap();
+    assert!(pdf_says(&printed.pdf, "DEVIS"));
+
+    // It was given all the layouts, as the library would have, and each only once.
+    let library = templates::list(&api, &ListQuery::default()).await.unwrap();
+    assert_eq!(library.len(), 5);
+    assert!(library.iter().all(|row| starters::is_as_shipped(&row.updated_at)));
+    assert_eq!(library.iter().filter(|row| row.is_default).count(), 4);
+    assert_eq!(starters::provide(&api).await.unwrap(), 0);
+    assert_eq!(starters::install_missing(&api).await.unwrap(), 0);
+    let quote = templates::for_printing(&api, TemplateKind::Devis).await.unwrap().unwrap();
+    assert_eq!(quote.schema, starters::starter_layout(TemplateKind::Devis), "stored and read back unchanged");
+
+    let draft = sales::create(&api, &SaleInput { lines: one_line("Revision"), ..Default::default() }).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+    let printed = print::prepare(&api, &invoice.id).await.unwrap().finish(&api).await.unwrap();
+    assert!(pdf_says(&printed.pdf, "FACTURE"));
+}
+
+/// What the shop did to a starter stands: neither printing nor the library brings it back.
+#[tokio::test]
+async fn a_starter_the_shop_removed_comes_back_only_when_asked_for() {
+    let api = shop().await;
+    let everything = ListQuery { kind: None, include_archived: true };
+    assert_eq!(starters::provide(&api).await.unwrap(), 5);
+    let chosen = |kind| {
+        let api = api.clone();
+        async move { templates::for_printing(&api, kind).await.unwrap() }
+    };
+    let quote_template = chosen(TemplateKind::Devis).await.unwrap();
+    templates::delete(&api, &quote_template.id).await.unwrap();
+    let invoice_template = chosen(TemplateKind::Facture).await.unwrap();
+    let mut archived = invoice_template.as_input();
+    archived.is_default = Some(false);
+    archived.is_archived = Some(true);
+    let archived = templates::update(&api, &invoice_template.id, &archived).await.unwrap();
+    assert!(!starters::is_as_shipped(&archived.updated_at));
+
+    let quote = sales::create(&api, &SaleInput { status: DraftStatus::Quote, lines: one_line("Pneu arriere"), ..Default::default() }).await.unwrap();
+    assert_eq!(print::prepare(&api, &quote.id).await.unwrap_err(), PrintError::NoTemplate(TemplateKind::Devis));
+    let draft = sales::create(&api, &SaleInput { lines: one_line("Revision"), ..Default::default() }).await.unwrap();
+    let invoice = sales::validate(&api, &draft.id).await.unwrap();
+    assert_eq!(print::prepare(&api, &invoice.id).await.unwrap_err(), PrintError::NoTemplate(TemplateKind::Facture));
+    assert!(prints_in_the_journal(&api).await.is_empty(), "the original is not used up");
+
+    // An emptied library stays empty.
+    for row in templates::list(&api, &everything).await.unwrap() {
+        templates::delete(&api, &row.id).await.unwrap();
+    }
+    assert_eq!(starters::provide(&api).await.unwrap(), 0);
+    assert!(templates::list(&api, &everything).await.unwrap().is_empty());
+
+    // « Installer les modèles de base » is the shop asking.
+    assert_eq!(starters::install_missing(&api).await.unwrap(), 5);
+    print::prepare(&api, &quote.id).await.expect("the quote template is back");
+    assert_eq!(starters::provide(&api).await.unwrap(), 0);
+    assert_eq!(templates::list(&api, &everything).await.unwrap().len(), 5);
+}
+
+/// A library that already has a starter's name, or a default of its kind, keeps its own.
+#[tokio::test]
+async fn the_shops_own_templates_are_neither_doubled_nor_unseated() {
+    let api = shop().await;
+    let own = templates::create(&api, &input("Mon devis", TemplateKind::Devis, Layout::default())).await.unwrap();
+    templates::set_default(&api, &own.id).await.unwrap();
+    templates::create(&api, &input("Facture atelier", TemplateKind::Facture, Layout::default())).await.unwrap();
+    assert_eq!(starters::provide(&api).await.unwrap(), 4);
+
+    let library = templates::list(&api, &ListQuery::default()).await.unwrap();
+    assert_eq!(library.iter().filter(|row| row.name == "Facture atelier").count(), 1);
+    assert_eq!(templates::for_printing(&api, TemplateKind::Devis).await.unwrap().map(|template| template.id), Some(own.id));
+    let defaults = library.iter().filter(|row| row.kind == TemplateKind::Devis && row.is_default).count();
+    assert_eq!(defaults, 1);
+}
+
 // ---- printing -----------------------------------------------------------------------------------
 
 /// Whether the file writes `text` somewhere (ASCII only: the file holds it letter by letter).
@@ -207,6 +287,9 @@ async fn a_sealed_invoice_prints_as_the_original_then_as_copies() {
     let number = invoice.reference.clone().expect("a sealed invoice has its number");
 
     // Without a template nothing is printed, and nothing is traced: the original is not used up.
+    starters::provide(&api).await.unwrap();
+    let template = templates::for_printing(&api, TemplateKind::Facture).await.unwrap().unwrap();
+    templates::delete(&api, &template.id).await.unwrap();
     assert_eq!(print::prepare(&api, &invoice.id).await.unwrap_err(), PrintError::NoTemplate(TemplateKind::Facture));
     starters::install_missing(&api).await.unwrap();
     let job = print::prepare(&api, &invoice.id).await.unwrap();

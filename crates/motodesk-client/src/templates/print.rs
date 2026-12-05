@@ -17,7 +17,7 @@ use super::document::{document_data, template_kind_for, DocumentContext};
 use super::render::{self, Picture, Pictures};
 use super::sample::{shop_block, LOGO_SOURCE};
 use super::schema::{Kind, Layout};
-use super::{for_printing, pdf, TemplateKind};
+use super::{for_printing, pdf, starters, TemplateKind};
 use crate::error::ApiError;
 use crate::sales::{self, Reprint, Sale};
 use crate::session::Client;
@@ -105,7 +105,14 @@ pub async fn preview(client: &Client, sale_id: &str) -> Result<Vec<render::PageD
 
 async fn job(client: &Client, sale: Sale) -> Result<PrintJob, PrintError> {
     let kind = template_kind_for(&sale);
-    let template = for_printing(client, kind).await?.ok_or(PrintError::NoTemplate(kind))?;
+    let template = match for_printing(client, kind).await? {
+        Some(template) => template,
+        // A new shop has not been given its layouts yet. One that removed them gets nothing.
+        None => {
+            starters::provide(client).await?;
+            for_printing(client, kind).await?.ok_or(PrintError::NoTemplate(kind))?
+        }
+    };
 
     // The full customer record carries the address and the vehicles. A customer who is no
     // longer there prints as a passing one; any other failure stops here, before the trace.

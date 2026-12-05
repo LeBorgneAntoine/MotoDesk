@@ -14,7 +14,7 @@ use crate::local_server::{backup, db, fiscal};
 use crate::local_server::local_accounts;
 use crate::local_server::mesh::network_tests::serve;
 use crate::local_server::mesh::{self, catchup, join, PeerInfo};
-use crate::local_server::routes::catalog::{settings_delete, settings_put, settings_put_key};
+use crate::local_server::routes::catalog::{settings_delete, settings_put, settings_put_key, templates_router};
 use crate::local_server::routes::pos::{checkout, CheckoutBody, CheckoutPayment};
 use crate::local_server::routes::sales::{compute, LineInputBody};
 use crate::local_server::state::SharedState;
@@ -478,3 +478,96 @@ async fn an_invoice_paid_on_one_pc_is_paid_on_the_other_until_the_payment_is_tak
     assert_eq!(refused(&b).await, Vec::<String>::new());
 }
 
+
+// ---- Starter templates ----------------------------------------------------------------------
+
+const STARTER: Uuid = Uuid::from_u128(0x5ca1ab1e_0000_4000_8000_000000000002);
+
+/// One request to `/api/templates`, and what it answered.
+async fn templates(state: &SharedState, method: &str, path: &str, body: serde_json::Value) -> serde_json::Value {
+    use tower::ServiceExt;
+
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(if body.is_null() { String::new() } else { body.to_string() }))
+        .unwrap();
+    let answer = templates_router().with_state(state.clone()).oneshot(request).await.unwrap();
+    let status = answer.status();
+    let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+    assert!(status.is_success(), "{method} {path}: {status} {}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// A PC gives itself the starter it has never had, as the interface asks it to.
+async fn give_itself_a_starter(state: &SharedState) -> i64 {
+    let starter = json!([{ "id": STARTER, "name": "Devis atelier", "kind": "devis", "schema": { "version": 1 }, "make_default": true }]);
+    templates(state, "POST", "/starters", starter).await["added"].as_i64().unwrap()
+}
+
+/// The starter as a PC holds it: its name, whether archived and deleted, and its layout.
+async fn held(state: &SharedState) -> (String, i64, bool, String) {
+    assert_eq!(count(state, "SELECT COUNT(*) FROM doc_templates").await, 1);
+    sqlx::query_as("SELECT name, is_archived, deleted_at IS NOT NULL, schema FROM doc_templates")
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+async fn rename_then_archive(state: &SharedState) {
+    let path = format!("/{STARTER}");
+    let mut changed = json!({ "name": "Devis moto", "kind": "devis", "schema": { "version": 1 } });
+    templates(state, "PATCH", &path, changed.clone()).await;
+    changed["is_archived"] = json!(true);
+    changed["is_default"] = json!(false);
+    templates(state, "PATCH", &path, changed).await;
+}
+
+#[tokio::test]
+async fn two_pcs_that_give_themselves_the_starters_hold_one_of_each() {
+    let (a, peer_a, b) = two_pcs().await;
+    assert_eq!(give_itself_a_starter(&a).await, 1);
+    assert_eq!(give_itself_a_starter(&b).await, 1);
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(held(&a).await, held(&b).await);
+    assert_eq!(count(&a, "SELECT COUNT(*) FROM change_log WHERE entity_type = 'doc_template'").await, 0);
+}
+
+#[tokio::test]
+async fn what_one_pc_did_to_a_starter_stands_on_a_pc_that_already_had_its_own() {
+    let (a, peer_a, b) = two_pcs().await;
+    give_itself_a_starter(&b).await;
+    give_itself_a_starter(&a).await;
+    rename_then_archive(&a).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(held(&b).await, ("Devis moto".to_string(), 1, false, r#"{"version":1}"#.to_string()));
+
+    templates(&a, "DELETE", &format!("/{STARTER}"), serde_json::Value::Null).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert!(held(&b).await.2, "deleted on B too");
+    assert_eq!(give_itself_a_starter(&b).await, 0);
+}
+
+#[tokio::test]
+async fn a_pc_that_gets_the_changes_first_does_not_lay_its_own_starter_over_them() {
+    let (a, peer_a, b) = two_pcs().await;
+    give_itself_a_starter(&a).await;
+    rename_then_archive(&a).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(give_itself_a_starter(&b).await, 0);
+    assert_eq!(held(&b).await, ("Devis moto".to_string(), 1, false, r#"{"version":1}"#.to_string()));
+}
+
+/// The deletion reaches a PC that never had the starter: it waits, and takes it as it is made.
+#[tokio::test]
+async fn a_starter_deleted_elsewhere_is_not_brought_back_by_a_new_pc() {
+    let (a, peer_a, b) = two_pcs().await;
+    give_itself_a_starter(&a).await;
+    templates(&a, "DELETE", &format!("/{STARTER}"), serde_json::Value::Null).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+
+    give_itself_a_starter(&b).await;
+    assert!(held(&b).await.2, "deleted as soon as it is made");
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0);
+}

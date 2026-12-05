@@ -36,7 +36,7 @@ const PANEL_SCALE: f32 = 1.6;
 struct Loaded {
     items: Vec<TemplateSummary>,
     layouts: HashMap<String, Layout>,
-    /// How many starter templates were installed on the way (an empty library gets them).
+    /// How many starter templates were installed on the way (a new shop gets them).
     seeded: usize,
 }
 
@@ -68,6 +68,11 @@ pub struct TemplatesPage {
 
 fn plural(count: usize) -> String {
     if count == 1 { "1 modèle de base installé.".to_string() } else { format!("{count} modèles de base installés.") }
+}
+
+/// When a card's template was last changed. A starter nobody touched carries no date.
+fn changed_label(updated_at: &str) -> String {
+    if starters::is_as_shipped(updated_at) { "Fourni avec Motodesk".to_string() } else { format!("Modifié le {}", format::date(updated_at)) }
 }
 
 /// The line under the title: how many templates are shown, and through which filters.
@@ -153,15 +158,9 @@ impl TemplatesPage {
         cx.api_in(
             window,
             move |client| async move {
-                let mut items = templates::list(&client, &query).await?;
-                let mut seeded = 0;
-                // A library with nothing in it gets the starter templates, once.
-                if items.is_empty() && query == ListQuery::default() {
-                    seeded = starters::install_missing(&client).await?;
-                    if seeded > 0 {
-                        items = templates::list(&client, &query).await?;
-                    }
-                }
+                // A shop that has never had the starter templates gets them; none it removed.
+                let seeded = starters::provide(&client).await?;
+                let items = templates::list(&client, &query).await?;
                 let mut layouts = HashMap::new();
                 for item in &items {
                     // A template that cannot be read keeps its card, without a page on it.
@@ -496,7 +495,7 @@ impl TemplatesPage {
                             .gap(m.space_2)
                             .items_center()
                             .child(Tag::new(item.kind.label()).status(Status::Accent))
-                            .child(div().fs(m.fs_xs).text_color(c.text_muted).child(format!("Modifié le {}", format::date(&item.updated_at)))),
+                            .child(div().fs(m.fs_xs).text_color(c.text_muted).child(changed_label(&item.updated_at))),
                     ),
             )
             .child(
@@ -550,7 +549,7 @@ impl TemplatesPage {
                 InfoItem::new("Format", Some(format!("{} · {orientation}", if item.page_size.is_empty() { "A4" } else { item.page_size.as_str() }))),
                 InfoItem::new("Par défaut", Some(if item.is_default { "Oui" } else { "Non" })),
                 InfoItem::new("Statut", Some(if item.is_archived { "Archivé" } else { "Actif" })),
-                InfoItem::new("Dernière modification", Some(format::date_time(&item.updated_at))),
+                InfoItem::new("Dernière modification", Some(if starters::is_as_shipped(&item.updated_at) { "Aucune".to_string() } else { format::date_time(&item.updated_at) })),
             ])))
             .child(PanelSection::new("Utilisation").icon(IconName::FileText).child(
                 row().gap(m.space_3).items_center().child(usage).when(!item.is_default && !item.is_archived, |this| {
