@@ -2,20 +2,49 @@ name: Release
 
 # Push a tag such as v1.0.0 to build the Windows installer and open a draft
 # release. The release stays a draft until someone reads it and publishes it.
+#
+# Installed copies run any update signed with the maintainer's key. So the key, and the right
+# to write to the repository, are kept away from the build, which runs code from many places:
+# actions, the packaging tool, every dependency and its build script. The tests of
+# tools/release hold this file to that.
 on:
   push:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  windows:
+  # Asked first, by a job that runs nothing from outside: a missing key is learned in seconds
+  # rather than after the build. Only the answer reaches the step, not the key.
+  key:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # Installed copies only accept updates signed with this key (see docs/mises-a-jour.md).
+      # Without it the installer could not be updated, so refuse to produce one. The secrets
+      # keep the names they were created under.
+      - name: The signing key must be set
+        env:
+          KEY_IS_SET: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$KEY_IS_SET" != "true" ]; then
+            echo "::error::Add the repository secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (docs/mises-a-jour.md)."
+            exit 1
+          fi
+
+  # No secret and no right to write here. No build cache either: what is released is built
+  # from the sources and the locked dependencies, not from what an earlier run left behind.
+  build:
+    needs: key
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: stable
 
       # The version of the application is the one of its package: what it reports as running,
       # what the installer is named after, and what an update is compared with.
@@ -43,24 +72,11 @@ jobs:
             *) echo "::error::Set the repository variable MOTODESK_CLOUD_URL to the server's https address."; exit 1 ;;
           esac
 
-      # Installed copies only accept updates signed with this key (see docs/mises-a-jour.md).
-      # Without it the installer could not be updated, so refuse to produce one. The secrets
-      # keep the names they were created under.
-      - name: The signing key must be set
+      # Asked before the long steps: a version without a section in the changelog is not
+      # built, nor is one whose Cargo.lock was not committed with it.
+      - name: The version must have its notes
         shell: bash
-        env:
-          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::Add the repository secrets TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (docs/mises-a-jour.md)."
-            exit 1
-          fi
-
-      # The release notes are this version's section of the changelog; the application shows
-      # the same text before the update is installed. A version without a section is not built.
-      - name: Release notes
-        shell: bash
-        run: cargo run -p motodesk-release -- notes "${GITHUB_REF_NAME#v}" CHANGELOG.md release-notes.md
+        run: cargo run --locked -p motodesk-release -- notes "${GITHUB_REF_NAME#v}" CHANGELOG.md release-notes.md
 
       # Databases of the tests go to the work disk, not the system disk (see ci.yml).
       - name: Tests
@@ -78,19 +94,51 @@ jobs:
           MOTODESK_CLOUD_URL: ${{ vars.MOTODESK_CLOUD_URL }}
         run: cargo packager --release -p motodesk-gpui
 
-      # Signed the way installed copies verify it, with the version it is for; then the file
-      # they read to learn that this version exists.
-      - name: Signature, update manifest and checksums
-        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer
+          path: target/release/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that is given the key or may write to the repository. Besides the installer
+  # it takes from the build, nothing from outside runs here but GitHub's own two actions and
+  # the release tool, built from the locked dependencies before the key is handed to it, with
+  # the Rust the runner comes with.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: installer
+          path: dist
+
+      - name: Release tool
+        run: cargo build --locked --release -p motodesk-release
+
+      # This version's section of the changelog; the application shows the same text before
+      # the update is installed.
+      - name: Release notes
+        run: target/release/motodesk-release notes "${GITHUB_REF_NAME#v}" CHANGELOG.md release-notes.md
+
+      # Signed the way installed copies verify it, with the version it is for.
+      - name: Signature
         env:
           MOTODESK_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           MOTODESK_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: target/release/motodesk-release sign dist/*-setup.exe "${GITHUB_REF_NAME#v}"
+
+      # The file installed copies read to learn that this version exists.
+      - name: Update manifest and checksums
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          installer=$(ls target/release/*-setup.exe)
-          cargo run -p motodesk-release -- sign "$installer" "$version"
-          cargo run -p motodesk-release -- manifest "$version" "$installer" "$GITHUB_REPOSITORY" release-notes.md target/release/latest.json
-          cd target/release
+          target/release/motodesk-release manifest "${GITHUB_REF_NAME#v}" dist/*-setup.exe "$GITHUB_REPOSITORY" release-notes.md dist/latest.json
+          cd dist
           sha256sum *-setup.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -98,14 +146,12 @@ jobs:
       # is published, which is the moment someone has read it. A pre-release (v1.2.0-rc.1) is
       # never served as "latest".
       - name: Draft release
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           flags=""
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" \
-            target/release/*-setup.exe target/release/*-setup.exe.sig \
-            target/release/latest.json target/release/SHA256SUMS.txt \
+            dist/*-setup.exe dist/*-setup.exe.sig dist/latest.json dist/SHA256SUMS.txt \
             --draft $flags --verify-tag --title "Motodesk ${GITHUB_REF_NAME#v}" \
             --notes-file release-notes.md
