@@ -42,13 +42,36 @@ pub fn to_stock() -> MenuEntry {
     MenuEntry::new("Inventaire", go(router::STOCK)).icon(IconName::Package).shortcut("Ctrl+3")
 }
 
-const DOCUMENTATION: &str = "Motodesk est le système d'exploitation du magasin : clients, atelier, stock, ventes et comptabilité fiscale.\n\n\
-- **Ventes** — devis, factures, avoirs. Une validation scelle le document.\n\
-- **Caisse** — à activer par machine dans Paramètres › Caisse.\n\
-- **Atelier** — colonnes En attente / En cours / Prêt / Facturé.\n\
-- **Comptabilité** — journaux, TVA, FEC, clôtures. La chaîne ISCA commence au premier document validé dans Motodesk.\n\
-- **Sauvegardes** — Paramètres › Sauvegardes pour exporter la boutique vers un nouveau PC.\n\n\
-L'historique Motogest importé reste consultable ; il n'entre pas dans le journal fiscal de Motodesk.";
+const GETTING_STARTED: &str = "Ce qu'un administrateur règle avant la première vente. Sur un réseau local, rangez d'abord hors de ce poste la **clé de récupération** donnée à sa création.\n\n\
+1. **Votre entreprise** — dans Paramètres : Entreprise, Contact, Légal & fiscal et Facturation. Tant qu'il manque une mention obligatoire, aucune facture ne peut être validée.\n\
+2. **Les modèles d'impression** — ouvrez une fois l'écran Modèles : les modèles de base s'y installent. Avant cela, ni devis ni facture ne s'imprime.\n\
+3. **L'équipe** — Employés : un compte par personne, administrateur ou employé.\n\
+4. **Les sauvegardes** — Paramètres › Sauvegardes : choisissez un mot de passe (sans lui, aucune sauvegarde automatique n'est écrite) et un dossier de copie hors de ce poste. Gardez ce mot de passe hors de l'atelier : sans lui, une sauvegarde est illisible.\n\
+5. **La caisse** — sur le poste qui encaisse : Paramètres › Caisse.\n\
+6. **Vos fichiers existants** — Données › Import reprend par fichiers CSV les clients, catégories, produits avec leur stock, véhicules et ventes. Les ventes reprises n'entrent pas dans le journal fiscal.\n\n\
+La cloche, en haut de la fenêtre, signale ce qui demande votre attention.";
+
+/// One line for each screen of the rail, under the name the rail gives it.
+const SCREENS: &str = "- **Tableau de bord** — les chiffres du moment et l'activité récente.\n\
+- **Assistant** — des questions sur l'atelier, et des changements proposés que vous confirmez. Il lui faut internet et une clé OpenRouter (Paramètres › Assistant). Vos questions partent chez OpenRouter ; les données de l'atelier, seulement si le réglage « Données de l'atelier » l'autorise.\n\
+- **Clients & Véhicules** — particuliers et professionnels, avec leurs véhicules.\n\
+- **L'Atelier** — les ordres de réparation : En attente, En cours, Prêt. Un ordre passe à Facturé quand sa facture est validée.\n\
+- **Parc VN/VO** — les véhicules à vendre, neufs et d'occasion.\n\
+- **Inventaire** — produits et services, réceptions fournisseur, mouvements et stock bas.\n\
+- **Ventes** — devis, factures et avoirs. Valider une facture lui donne son numéro et la scelle : une erreur se corrige ensuite par un avoir.\n\
+- **Comptabilité** — journaux, TVA, FEC, clôtures et archives.\n\
+- **Modèles** — la mise en page de ce qui s'imprime.\n\
+- **Dossier partagé** — des fichiers sensibles, chiffrés, avec un accès choisi dossier par dossier.\n\
+- **Employés** (administrateurs) — les comptes ; sur un réseau local, la clé de récupération et les postes.\n\
+- **Données** (administrateurs) — les tables de la base, la console SQL et l'import.\n\
+- **Paramètres** — l'entreprise et le poste. Sans être administrateur, seule l'apparence se change.";
+
+const TROUBLE: &str = "- **Mot de passe oublié** — un employé en demande un nouveau à un administrateur. Sur un réseau local, si aucun administrateur ne peut plus se connecter : « Mot de passe perdu ? » à l'écran d'accès, avec la clé de récupération.\n\
+- **Ajouter un poste au réseau local** — sur le nouveau poste, rejoignez le réseau avec un compte administrateur, un autre poste de l'atelier étant allumé. S'il n'est pas trouvé : « Indiquer l'adresse d'un poste » ; l'adresse se lit dans Paramètres › Synchronisation.\n\
+- **Poste perdu ou volé** — Employés › Retirer ce poste, puis « Reconnecter ce poste » sur chacun des autres. Changez aussi les mots de passe.\n\
+- **Remplacer un PC** — Paramètres › Sauvegardes › Exporter cet ordinateur ; sur le PC neuf, « Restaurer une sauvegarde » à l'écran d'accès.\n\
+- **Une facture validée est fausse** — elle ne se modifie pas : établissez un avoir.\n\
+- **Demander de l'aide** — Paramètres › Sauvegardes › Diagnostic : ouvrez le dossier des journaux et joignez-les à votre demande.";
 
 const SHORTCUTS: &str = "- **Ctrl+N** — nouveau devis\n\
 - **Ctrl+Maj+R** — nouvel ordre d'atelier\n\
@@ -60,27 +83,33 @@ Chaque écran rappelle ses propres raccourcis dans ses menus, en haut de la fen�
 /// What « À propos » says.
 fn about() -> String {
     format!(
-        "Motodesk {VERSION} — application de gestion pour ateliers moto et cycle, hors ligne d'abord, synchro cloud et réseau local.\n\n\
-         Les ventes validées sont chaînées et signées (ISCA). Motogest historique reste l'archive légale des années antérieures à la bascule."
+        "Motodesk {VERSION} — gestion des ateliers et concessions de véhicules. Fonctionne hors ligne ; le réseau local et la synchronisation en ligne sont facultatifs.\n\n\
+         Les factures, avoirs et tickets validés sont chaînés et signés dans un journal fiscal."
     )
 }
 
 /// One of the help windows: a title and a few lines.
 fn open_help(title: &'static str, text: String, window: &mut Window, cx: &mut App) {
-    Modal::new(title).width(px(560.)).open(
+    Modal::new(title).width(px(600.)).open(
         window,
         cx,
-        move |_, _| element(Prose::new("help-text", text.clone()).compact()),
+        // A page longer than a small window scrolls, and its button stays in view.
+        move |window, _| {
+            element(div().id("help-scroll").max_h(window.viewport_size().height * 0.6).overflow_y_scroll().child(Prose::new("help-text", text.clone()).compact()))
+        },
         |_, _| vec![element(Button::new("help-close").primary().label("Fermer").on_click(|_, window, cx| close_modal(window, cx)))],
     );
 }
 
-/// « Aide »: what Motodesk is, its shortcuts, and which version runs.
+/// « Aide »: how to begin, what each screen is for, what to do when something goes wrong, the
+/// shortcuts, and which version runs.
 pub fn help() -> MenuGroup {
     MenuGroup::new(
         "Aide",
         vec![
-            MenuEntry::new("Documentation", |window, cx| open_help("Documentation", DOCUMENTATION.to_string(), window, cx)).icon(IconName::FileText),
+            MenuEntry::new("Bien démarrer", |window, cx| open_help("Bien démarrer", GETTING_STARTED.to_string(), window, cx)).icon(IconName::FileText),
+            MenuEntry::new("Les écrans", |window, cx| open_help("Les écrans", SCREENS.to_string(), window, cx)).icon(IconName::LayoutDashboard),
+            MenuEntry::new("En cas de problème", |window, cx| open_help("En cas de problème", TROUBLE.to_string(), window, cx)).icon(IconName::Info),
             MenuEntry::new("Raccourcis clavier", |window, cx| open_help("Raccourcis clavier", SHORTCUTS.to_string(), window, cx))
                 .icon(IconName::Keyboard)
                 .shortcut("Ctrl+/"),
@@ -92,7 +121,15 @@ pub fn help() -> MenuGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHORTCUTS, about};
+    use super::{SCREENS, SHORTCUTS, about};
+
+    /// A screen added or renamed in the rail has its line in the help.
+    #[test]
+    fn the_help_has_a_line_for_every_screen() {
+        for (_, label, _, _) in crate::shell::MODULES {
+            assert!(SCREENS.contains(&format!("**{label}**")), "{label}");
+        }
+    }
 
     #[test]
     fn the_help_names_the_version_and_the_keys() {

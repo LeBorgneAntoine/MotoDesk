@@ -33,6 +33,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Aide : les textes ne parlent plus de « Motogest », l’ancien nom, et sont réécrits en trois pages : « Bien démarrer », « Les écrans » et « En cas de problème ».
 - Ticket de caisse : la TVA est détaillée par taux (base HT, TVA, TTC), et une entreprise en franchise y imprime sa mention (« TVA non applicable, art. 293 B du CGI »).
 - Documents : une information absente n’imprime plus son libellé seul (« Tél. · », « VIN », « IBAN · BIC », « Réf. »), et la ligne vide ne prend plus de place. Un avoir n’affiche plus d’échéance ni de reste dû.
 - Import : mettre à jour des clients existants n’efface plus leur plafond d’encours sur les autres postes.
