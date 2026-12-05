@@ -385,10 +385,9 @@ pub(crate) async fn persist_snapshot_with(
             .await?;
         }
         EntityType::DocTemplate => {
-            let schema = p
-                .get("schema")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "{}".into());
+            // A change that leaves the layout alone is laid over the stored row, where it is
+            // already text: encoded again, it would no longer be a layout.
+            let schema = json_text(p.get("schema"));
             sqlx::query(
                 r#"
                 INSERT INTO doc_templates (

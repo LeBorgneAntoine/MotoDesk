@@ -717,6 +717,12 @@ pub async fn apply_batch(
     Ok(MeshApplyResponse { applied, skipped })
 }
 
+/// Try the changes that are waiting, in a transaction that has just made rows they may be
+/// waiting for. Returns how many were applied.
+pub(crate) async fn apply_waiting(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> LocalResult<u32> {
+    deferred::retry(tx).await
+}
+
 /// What became of a change that raised no error.
 enum Applied {
     Done,

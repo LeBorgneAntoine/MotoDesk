@@ -44,7 +44,7 @@ pub fn to_stock() -> MenuEntry {
 
 const GETTING_STARTED: &str = "Ce qu'un administrateur règle avant la première vente. Sur un réseau local, rangez d'abord hors de ce poste la **clé de récupération** donnée à sa création.\n\n\
 1. **Votre entreprise** — dans Paramètres : Entreprise, Contact, Légal & fiscal et Facturation. Tant qu'il manque une mention obligatoire, aucune facture ne peut être validée.\n\
-2. **Les modèles d'impression** — ouvrez une fois l'écran Modèles : les modèles de base s'y installent. Avant cela, ni devis ni facture ne s'imprime.\n\
+2. **Les modèles d'impression** — ceux de la facture, du devis et du bon de livraison sont fournis : il n'y a rien à préparer pour imprimer. Adaptez-les, si vous voulez, dans Modèles.\n\
 3. **L'équipe** — Employés : un compte par personne, administrateur ou employé.\n\
 4. **Les sauvegardes** — Paramètres › Sauvegardes : choisissez un mot de passe (sans lui, aucune sauvegarde automatique n'est écrite) et un dossier de copie hors de ce poste. Gardez ce mot de passe hors de l'atelier : sans lui, une sauvegarde est illisible.\n\
 5. **La caisse** — sur le poste qui encaisse : Paramètres › Caisse.\n\
