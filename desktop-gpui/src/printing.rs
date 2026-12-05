@@ -1,5 +1,6 @@
 //! Handing a document to the program this PC opens PDF files with: that is where it is printed
-//! from. There is no browser here to ask the system for its print dialog.
+//! from. There is no browser here to ask the system for its print dialog. The licences of the
+//! app's components, too long for a window, are handed to its text reader the same way.
 //!
 //! The file is written in a folder of this app under the system's temporary folder. It holds
 //! what the document holds (a customer's name and address, or a recovery key), so the folder
@@ -36,12 +37,12 @@ fn safe_name(stem: &str) -> String {
     if name.is_empty() { "Document".to_string() } else { name.to_string() }
 }
 
-fn write_in(folder: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+fn write_in(folder: &Path, stem: &str, extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let stem = safe_name(stem);
     let mut attempt = 1;
     loop {
-        let name = if attempt == 1 { format!("{stem}.pdf") } else { format!("{stem} ({attempt}).pdf") };
+        let name = if attempt == 1 { format!("{stem}.{extension}") } else { format!("{stem} ({attempt}).{extension}") };
         let path = folder.join(name);
         match std::fs::write(&path, bytes) {
             Ok(()) => return Ok(path),
@@ -55,10 +56,16 @@ fn write_in(folder: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 
 /// Write a PDF as `<stem>.pdf` and say where it is.
 pub fn write(stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    write_in(&out_dir(), stem, bytes)
+    write_in(&out_dir(), stem, "pdf", bytes)
 }
 
-/// Open a document written by [`write`] in the program this PC reads PDF files with.
+/// Write a text as `<stem>.txt` and say where it is. For what holds nothing of the shop's: the
+/// folder keeps it from one start to the next.
+pub fn write_text(stem: &str, text: &str) -> io::Result<PathBuf> {
+    write_in(&out_dir(), stem, "txt", text.as_bytes())
+}
+
+/// Open a file written here in the program this PC reads its kind with.
 pub fn open(path: &Path, cx: &mut App) {
     if backend::dev_save_dir().is_none() {
         cx.open_with_system(path);
@@ -106,15 +113,16 @@ mod tests {
     #[test]
     fn a_document_goes_under_the_next_name_when_its_own_cannot_be_written() {
         let folder = scratch("write");
-        let first = write_in(&folder, "FA-1", b"one").unwrap();
+        let first = write_in(&folder, "FA-1", "pdf", b"one").unwrap();
         assert_eq!(first, folder.join("FA-1.pdf"));
         // Written again, it replaces itself.
-        assert_eq!(write_in(&folder, "FA-1", b"two").unwrap(), first);
+        assert_eq!(write_in(&folder, "FA-1", "pdf", b"two").unwrap(), first);
         assert_eq!(std::fs::read(&first).unwrap(), b"two");
+        assert_eq!(write_in(&folder, "FA-1", "txt", b"text").unwrap(), folder.join("FA-1.txt"));
 
         // A name that cannot be written (here, a folder is in the way) does not lose the document.
         std::fs::create_dir(folder.join("FA-2.pdf")).unwrap();
-        let other = write_in(&folder, "FA-2", b"three").unwrap();
+        let other = write_in(&folder, "FA-2", "pdf", b"three").unwrap();
         assert_eq!(other, folder.join("FA-2 (2).pdf"));
         assert_eq!(std::fs::read(other).unwrap(), b"three");
         let _ = std::fs::remove_dir_all(folder);
@@ -123,7 +131,7 @@ mod tests {
     #[test]
     fn starting_removes_the_documents_and_nothing_else() {
         let folder = scratch("sweep");
-        write_in(&folder, "FA-1", b"one").unwrap();
+        write_in(&folder, "FA-1", "pdf", b"one").unwrap();
         std::fs::write(folder.join("notes.txt"), b"kept").unwrap();
         std::fs::create_dir(folder.join("dossier.pdf")).unwrap();
         sweep_in(&folder);

@@ -160,6 +160,14 @@ cargo run -p motodesk-ui --example gallery     # tous les composants du kit d'in
 
 Les règles du kit d'interface (pas de couleur ni de taille en dur dans un écran, coins carrés) sont vérifiées par un test (`desktop-gpui/tests/ui_rules.rs`).
 
+L'application emporte les licences de ses composants (`desktop-gpui/THIRD-PARTY-LICENSES.txt`). Après tout changement de dépendances, un test de `tools/release` demande de réécrire ce fichier :
+
+```powershell
+cargo run -p motodesk-release -- licences desktop-gpui/THIRD-PARTY-LICENSES.txt
+```
+
+Relire alors ce qui y a changé. Une dépendance sous une licence qui n'a pas été examinée est refusée : la liste des licences admises est dans `tools/release/src/licences.rs`.
+
 L'intégration continue ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) les exécute à chaque *push*.
 
 ## Produire une version
@@ -241,5 +249,7 @@ Pour ajouter un module : exposer ses routes côté service (`crates/motodesk-ser
 ## Licence et mentions
 
 Le code est publié pour que chacun puisse le lire et le vérifier (c'est ce qui permet de s'y fier), mais ce n'est **pas** un logiciel libre : tous les droits sont réservés. Voir [`LICENSE`](LICENSE).
+
+Les composants tiers gardent leurs propres licences, réunies dans [`desktop-gpui/THIRD-PARTY-LICENSES.txt`](desktop-gpui/THIRD-PARTY-LICENSES.txt) et lisibles depuis le menu *Aide* de l'application.
 
 Motodesk n'est affilié à aucun éditeur de logiciel tiers. Les noms de logiciels ou de services cités dans la documentation (logiciels repris à l'import, OpenRouter, etc.) le sont à titre d'identification, et appartiennent à leurs propriétaires respectifs.
