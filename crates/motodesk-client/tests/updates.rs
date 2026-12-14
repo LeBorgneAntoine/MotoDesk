@@ -34,8 +34,16 @@ async fn release_server(keys: &KeyPair, version: &str, installer: Vec<u8>, serve
     address
 }
 
+fn public_key(keys: &KeyPair) -> String {
+    base64(keys.pk.to_box().unwrap().to_string())
+}
+
 fn source(address: &str, keys: &KeyPair) -> Source {
-    Source { endpoint: format!("{address}/latest.json"), public_key: base64(keys.pk.to_box().unwrap().to_string()), insecure: true }
+    Source { endpoint: format!("{address}/latest.json"), public_keys: vec![public_key(keys)], insecure: true }
+}
+
+fn compiled_in() -> Vec<String> {
+    Source::official().public_keys
 }
 
 #[tokio::test]
@@ -61,9 +69,11 @@ async fn a_newer_version_is_found_downloaded_and_verified() {
 
     // The same release, read by a program that trusts another key: refused.
     let stranger = KeyPair::generate_unencrypted_keypair().unwrap();
-    let refused =
-        updates::download(&Source { public_key: base64(stranger.pk.to_box().unwrap().to_string()), ..source.clone() }, &update, |_, _| {}).await;
+    let refused = updates::download(&Source { public_keys: vec![public_key(&stranger)], ..source.clone() }, &update, |_, _| {}).await;
     assert!(matches!(refused, Err(UpdateError::Signature(_))), "{refused:?}");
+    // Signed with the second of the keys a program trusts, as with its spare: accepted.
+    let both = Source { public_keys: vec![public_key(&stranger), public_key(&keys)], ..source.clone() };
+    assert_eq!(updates::download(&both, &update, |_, _| {}).await.unwrap(), installer);
     // And the official source never talks to a plain HTTP address.
     let official = updates::download(&Source { insecure: false, ..source.clone() }, &update, |_, _| {}).await;
     assert!(matches!(official, Err(UpdateError::Unreachable(_))), "{official:?}");
@@ -89,13 +99,13 @@ async fn a_server_with_no_release_or_out_of_reach_says_so() {
     let app =
         Router::new().route("/empty.json", get(|| async { StatusCode::NO_CONTENT })).route("/down.json", get(|| async { StatusCode::BAD_GATEWAY }));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let at = |path: &str| Source { endpoint: format!("{address}/{path}"), public_key: updates::PUBLIC_KEY.into(), insecure: true };
+    let at = |path: &str| Source { endpoint: format!("{address}/{path}"), public_keys: compiled_in(), insecure: true };
 
     assert_eq!(updates::check(&at("latest.json"), "0.1.0").await, Err(UpdateError::NoRelease), "nothing published yet");
     assert_eq!(updates::check(&at("empty.json"), "0.1.0").await, Ok(None), "the server says there is nothing newer");
     assert!(matches!(updates::check(&at("down.json"), "0.1.0").await, Err(UpdateError::Unreachable(_))));
     // Nobody listens there.
-    let nowhere = Source { endpoint: "http://127.0.0.1:9/latest.json".into(), public_key: updates::PUBLIC_KEY.into(), insecure: true };
+    let nowhere = Source { endpoint: "http://127.0.0.1:9/latest.json".into(), public_keys: compiled_in(), insecure: true };
     assert!(matches!(updates::check(&nowhere, "0.1.0").await, Err(UpdateError::Unreachable(_))));
     // The official source is never asked over plain HTTP.
     let plain = Source { insecure: false, ..at("latest.json") };

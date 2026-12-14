@@ -31,7 +31,7 @@ mod dev {
     pub fn source() -> Option<Source> {
         let endpoint = std::env::var("MOTODESK_DEV_UPDATE_ENDPOINT").ok().filter(|address| !address.is_empty())?;
         let public_key = std::env::var("MOTODESK_DEV_UPDATE_KEY").ok()?;
-        Some(Source { endpoint, public_key, insecure: true })
+        Some(Source { endpoint, public_keys: vec![public_key], insecure: true })
     }
 }
 

@@ -5,8 +5,9 @@
 //!
 //! - It is looked for at one address, fixed here: the project's published releases, over HTTPS.
 //! - The installer is signed with a private key held only by the maintainer; the matching
-//!   public key is compiled in ([`PUBLIC_KEY`]). An installer whose signature does not verify is
-//!   never handed over, whoever served it.
+//!   public keys are compiled in ([`PUBLIC_KEYS`]): the one releases are signed with, and a spare
+//!   kept offline. An installer whose signature none of them verifies is never handed over,
+//!   whoever served it.
 //! - A version that is not newer than the running one is never offered (no downgrade), and the
 //!   signature must name the version that was announced.
 //!
@@ -22,6 +23,10 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::device_store::DeviceFile;
+
+mod keys;
+
+pub use keys::PUBLIC_KEYS;
 
 /// Where a newer version is announced: the manifest attached to the latest published release.
 pub const ENDPOINT: &str = "https://github.com/LeBorgneAntoine/MotoDesk/releases/latest/download/latest.json";
@@ -48,16 +53,16 @@ const MAX_INSTALLER_BYTES: u64 = 500 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub endpoint: String,
-    /// A minisign public key, base64 of its file.
-    pub public_key: String,
+    /// The minisign public keys an installer may be signed with, each the base64 of its file.
+    pub public_keys: Vec<String>,
     /// Plain HTTP is accepted. Never for [`Source::official`]: only a stand-in on this PC.
     pub insecure: bool,
 }
 
 impl Source {
-    /// The project's releases, verified with the key compiled in.
+    /// The project's releases, verified with the keys compiled in.
     pub fn official() -> Self {
-        Source { endpoint: ENDPOINT.into(), public_key: PUBLIC_KEY.into(), insecure: false }
+        Source { endpoint: ENDPOINT.into(), public_keys: PUBLIC_KEYS.iter().map(|key| key.to_string()).collect(), insecure: false }
     }
 }
 
@@ -70,7 +75,8 @@ pub enum UpdateError {
     NoRelease,
     /// What it announced cannot be used: unreadable, not for this PC, or not over HTTPS.
     Manifest(String),
-    /// The installer is not signed by the maintainer's key, or not for the version announced.
+    /// The installer is not signed by one of the maintainer's keys, or not for the version
+    /// announced.
     Signature(String),
     /// The installer could not be written or started.
     File(String),
@@ -204,6 +210,20 @@ fn signed_version(trusted_comment: &str) -> Option<&str> {
     trusted_comment.split('\t').find_map(|field| field.strip_prefix("version:"))
 }
 
+/// Whether one of `public_keys` made this signature of `installer`.
+fn signed_by_one_of(installer: &[u8], signature: &Signature, public_keys: &[impl AsRef<str>]) -> Result<(), UpdateError> {
+    let invalid = |error: minisign_verify::Error| UpdateError::Signature(error.to_string());
+    let mut refusal = UpdateError::Signature("there is no key to verify it with".into());
+    for key in public_keys {
+        let key = PublicKey::decode(&text_of(key.as_ref())?).map_err(invalid)?;
+        match key.verify(installer, signature, true) {
+            Ok(()) => return Ok(()),
+            Err(error) => refusal = invalid(error),
+        }
+    }
+    Err(refusal)
+}
+
 /// Check that `installer` is what the maintainer signed, as the version announced.
 ///
 /// The manifest itself is not signed: on its own, its version does not prove which release
@@ -211,11 +231,10 @@ fn signed_version(trusted_comment: &str) -> Option<&str> {
 /// signature has verified: it is covered by it) is what stops a tampered manifest from
 /// dressing an older installer up as a new version. A signature that names no version is
 /// refused: the release tool always writes it (`tools/release`).
-pub fn verify(installer: &[u8], signature: &str, public_key: &str, announced_version: &str) -> Result<(), UpdateError> {
+pub fn verify(installer: &[u8], signature: &str, public_keys: &[impl AsRef<str>], announced_version: &str) -> Result<(), UpdateError> {
     let invalid = |error: minisign_verify::Error| UpdateError::Signature(error.to_string());
-    let key = PublicKey::decode(&text_of(public_key)?).map_err(invalid)?;
     let signature = Signature::decode(&text_of(signature)?).map_err(invalid)?;
-    key.verify(installer, &signature, true).map_err(invalid)?;
+    signed_by_one_of(installer, &signature, public_keys)?;
 
     let Some(signed) = signed_version(signature.trusted_comment()) else {
         return Err(UpdateError::Signature("the signature does not say which version it was made for".into()));
@@ -249,7 +268,7 @@ pub async fn download(source: &Source, update: &Update, mut progress: impl FnMut
         }
         progress(installer.len() as u64, total);
     }
-    verify(&installer, &update.signature, &source.public_key, &update.version)?;
+    verify(&installer, &update.signature, &source.public_keys, &update.version)?;
     if !installer.starts_with(b"MZ") {
         return Err(UpdateError::Manifest("what was signed is not a Windows program".into()));
     }
@@ -421,16 +440,17 @@ mod tests {
         let maintainer = Maintainer::new();
         let installer = b"MZ the installer of 0.2.0".to_vec();
         let signature = maintainer.sign(&installer, Some("0.2.0"));
-        let key = maintainer.public_key();
+        let key = [maintainer.public_key()];
         assert_eq!(verify(&installer, &signature, &key, "0.2.0"), Ok(()));
         assert_eq!(verify(&installer, &signature, &key, "v0.2.0"), Ok(()), "the same version, spelled with its v");
 
-        // One byte changed, another maintainer, the compiled-in key: never.
+        // One byte changed, another maintainer, the compiled-in keys, no key at all: never.
         let mut tampered = installer.clone();
         tampered[10] ^= 1;
         assert!(matches!(verify(&tampered, &signature, &key, "0.2.0"), Err(UpdateError::Signature(_))));
-        assert!(matches!(verify(&installer, &signature, &Maintainer::new().public_key(), "0.2.0"), Err(UpdateError::Signature(_))));
-        assert!(matches!(verify(&installer, &signature, PUBLIC_KEY, "0.2.0"), Err(UpdateError::Signature(_))));
+        assert!(matches!(verify(&installer, &signature, &[Maintainer::new().public_key()], "0.2.0"), Err(UpdateError::Signature(_))));
+        assert!(matches!(verify(&installer, &signature, PUBLIC_KEYS, "0.2.0"), Err(UpdateError::Signature(_))));
+        assert!(matches!(verify(&installer, &signature, &[] as &[&str], "0.2.0"), Err(UpdateError::Signature(_))));
         assert!(matches!(verify(&installer, "pas une signature", &key, "0.2.0"), Err(UpdateError::Signature(_))));
 
         // An older installer announced as a newer version: its signature says which it is.
@@ -441,13 +461,35 @@ mod tests {
     }
 
     #[test]
-    fn updates_come_from_the_projects_releases_under_the_maintainers_key() {
+    fn the_spare_key_is_trusted_as_the_release_key_is() {
+        let (release, spare) = (Maintainer::new(), Maintainer::new());
+        let keys = [release.public_key(), spare.public_key()];
+        let installer = b"MZ the installer of 0.2.0".to_vec();
+        for signer in [&release, &spare] {
+            let signature = signer.sign(&installer, Some("0.2.0"));
+            assert_eq!(verify(&installer, &signature, &keys, "0.2.0"), Ok(()));
+            // Whichever signed, the rules are the same.
+            assert!(matches!(verify(&installer, &signature, &keys, "0.3.0"), Err(UpdateError::Signature(_))));
+            assert!(matches!(verify(b"MZ something else", &signature, &keys, "0.2.0"), Err(UpdateError::Signature(_))));
+        }
+        let stranger = Maintainer::new().sign(&installer, Some("0.2.0"));
+        assert!(matches!(verify(&installer, &stranger, &keys, "0.2.0"), Err(UpdateError::Signature(_))));
+    }
+
+    #[test]
+    fn updates_come_from_the_projects_releases_under_the_maintainers_keys() {
         assert!(ENDPOINT.starts_with("https://github.com/LeBorgneAntoine/MotoDesk/releases/"), "an update may only come from the project's releases");
         let official = Source::official();
         assert!(!official.insecure, "updates are never looked for over plain HTTP");
-        let key = text_of(PUBLIC_KEY).unwrap();
-        assert!(key.starts_with("untrusted comment: minisign public key"), "{key}");
-        assert!(PublicKey::decode(&key).is_ok());
+        assert_eq!(official.public_keys, PUBLIC_KEYS);
+        let mut seen = std::collections::HashSet::new();
+        for key in PUBLIC_KEYS {
+            let text = text_of(key).unwrap();
+            assert!(text.starts_with("untrusted comment: minisign public key"), "{text}");
+            assert!(PublicKey::decode(&text).is_ok());
+            assert!(seen.insert(*key), "a key listed twice is no spare");
+        }
+        assert!(seen.len() >= 2, "a release key and its spare");
     }
 
     #[test]
