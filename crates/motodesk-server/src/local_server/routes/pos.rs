@@ -709,6 +709,13 @@ fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, vat_rates: &[Va
     }
     out.push(rule.clone());
 
+    let total_vat = sale.get("total_vat_cents").and_then(|v| v.as_i64());
+    let charged = total_vat.unwrap_or(0) != 0;
+    // A shop not subject to VAT that charged none shows no rate, no tax and no split of its
+    // total, only why. Not a credit note of a ticket issued while it was subject to it: that
+    // one still shows its VAT.
+    let exempt = !profile.vat_subject && !charged;
+
     if let Some(lines) = sale.get("lines").and_then(|v| v.as_array()) {
         for line in lines {
             let label = line.get("label").and_then(|v| v.as_str()).unwrap_or("");
@@ -723,30 +730,30 @@ fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, vat_rates: &[Va
                 &format!("{} x {}", quantity_label(qty), label),
                 &euros(ttc),
             ));
-            let mut detail = format!("  TVA {} %", percent_label(vat));
+            let mut detail = if exempt { String::new() } else { format!("  TVA {} %", percent_label(vat)) };
             if discount > 0 {
                 detail.push_str(&format!("  remise {} %", percent_label(discount)));
             }
-            out.push(detail);
+            if !detail.is_empty() {
+                out.push(detail);
+            }
         }
     }
 
     out.push(rule.clone());
     let total_ht = sale.get("total_ht_cents").and_then(|v| v.as_i64());
-    let total_vat = sale.get("total_vat_cents").and_then(|v| v.as_i64());
     let total_ttc = sale.get("total_ttc_cents").and_then(|v| v.as_i64());
-    if let Some(ht) = total_ht {
+    if let Some(ht) = total_ht.filter(|_| !exempt) {
         out.push(ticket_row("Total HT", &euros(ht)));
     }
-    if let Some(vat) = total_vat {
+    if let Some(vat) = total_vat.filter(|_| !exempt) {
         out.push(ticket_row("TVA", &euros(vat)));
     }
     if let Some(ttc) = total_ttc {
-        out.push(ticket_row("Total TTC", &euros(ttc)));
+        out.push(ticket_row(if exempt { "Total" } else { "Total TTC" }, &euros(ttc)));
     }
     out.push(rule.clone());
 
-    let charged = total_vat.unwrap_or(0) != 0;
     // What is charged at each rate (CGI ann. II art. 242 nonies A).
     if charged && !vat_rates.is_empty() {
         out.push(vat_row("Taux", "Base HT", "TVA", "TTC"));
@@ -760,9 +767,8 @@ fn ticket_text(profile: &mentions::CompanyProfile, sale: &Value, vat_rates: &[Va
         }
         out.push(rule.clone());
     }
-    // Why no VAT is charged. Never beside VAT that is: a credit note of a ticket issued while the
-    // business was subject to it still shows that VAT.
-    if !profile.vat_subject && !charged && !profile.vat_exemption_text.trim().is_empty() {
+    // Why no VAT is charged. Never beside VAT that is.
+    if exempt && !profile.vat_exemption_text.trim().is_empty() {
         out.extend(ticket_paragraph(&profile.vat_exemption_text));
         out.push(rule.clone());
     }
@@ -1637,7 +1643,13 @@ mod tests {
     fn a_ticket_without_vat_says_why_and_shows_no_rate() {
         let wording = "TVA non applicable, art. 293 B du CGI. Prix nets, sans taxe à récupérer.";
         let profile = mentions::CompanyProfile { vat_subject: false, vat_exemption_text: wording.into(), ..Default::default() };
-        let sale = |vat: i64| json!({ "total_ht_cents": 5000, "total_vat_cents": vat, "total_ttc_cents": 5000 + vat, "lines": [] });
+        let sale = |vat: i64| {
+            let rate = if vat == 0 { 0 } else { 2000 };
+            json!({ "total_ht_cents": 5000, "total_vat_cents": vat, "total_ttc_cents": 5000 + vat, "lines": [
+                { "label": "Casque", "quantity_milli": 1000, "line_total_ttc_cents": 3000, "vat_rate_bp": rate, "discount_bp": 0 },
+                { "label": "Gants", "quantity_milli": 1000, "line_total_ttc_cents": 2000 + vat, "vat_rate_bp": rate, "discount_bp": 1000 },
+            ] })
+        };
         let nothing = [VatBucket { rate_bp: 0, base_ht_cents: 5_000, vat_cents: 0, total_ttc_cents: 5_000 }];
 
         let text = ticket_text(&profile, &sale(0), &nothing, false);
@@ -1645,12 +1657,23 @@ mod tests {
         assert!(said.contains(wording), "the whole wording, over as many lines as it takes: {text}");
         assert!(text.lines().all(|l| l.chars().count() <= 42), "{text}");
         assert!(!text.contains("Base HT"), "{text}");
+        // No rate, no tax and one total; a discount is still said.
+        assert!(!text.contains("TVA 0") && !text.contains("Total HT") && !text.contains("TTC"), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("TVA ") && l.ends_with('€')), "{text}");
+        assert!(text.lines().any(|l| l.starts_with("Total ") && l.ends_with("50,00 €")), "{text}");
+        assert!(text.contains("\n  remise 10 %\n"), "{text}");
+        assert!(text.contains("30,00 €\n1 x Gants"), "no empty line under an article: {text}");
 
         // A credit note of a ticket sold while VAT was charged still shows it.
-        assert!(!ticket_text(&profile, &sale(1000), &[], false).contains("293 B"));
-        // A business subject to VAT says nothing of the exemption, whatever it has typed.
+        let credit = ticket_text(&profile, &sale(1000), &[], false);
+        assert!(!credit.contains("293 B"), "{credit}");
+        assert!(credit.contains("TVA 20 %") && credit.contains("Total HT") && credit.contains("Total TTC"), "{credit}");
+        // A business subject to VAT says nothing of the exemption, whatever it has typed, and
+        // shows the rate of a line it charged nothing on.
         let subject = mentions::CompanyProfile { vat_subject: true, ..profile.clone() };
-        assert!(!ticket_text(&subject, &sale(0), &nothing, false).contains("293 B"));
+        let taxed = ticket_text(&subject, &sale(0), &nothing, false);
+        assert!(!taxed.contains("293 B"), "{taxed}");
+        assert!(taxed.contains("TVA 0 %") && taxed.contains("Total HT") && taxed.contains("Total TTC"), "{taxed}");
     }
 
     /// The table prints what the journal sealed, rate by rate.
@@ -1702,7 +1725,7 @@ mod tests {
         .unwrap();
         let text = print(out["sale"]["id"].as_str().unwrap().parse().unwrap()).await;
         assert!(text.contains("TVA non applicable, art. 293 B du CGI."), "{text}");
-        assert!(!text.contains("Base HT"), "{text}");
+        assert!(!text.contains("Base HT") && !text.contains("TVA 0") && !text.contains("Total HT"), "{text}");
         let copy = print(charged).await;
         assert!(copy.contains("DUPLICATA") && copy.contains("Base HT") && !copy.contains("293 B"), "{copy}");
     }
