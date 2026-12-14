@@ -21,7 +21,7 @@ use motodesk_ui::*;
 
 use crate::auth::{AuthStore, flows};
 use crate::backend::{ApiExt as _, PickExt as _};
-use crate::format::humanize_error;
+use crate::format::{self, humanize_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -563,6 +563,13 @@ impl AuthPage {
             }
             _ if self.restore_queued => form.child(Self::restore_ready(cx)),
             _ => form
+                .children(AuthStore::global(cx).read(cx).access_changed_at.as_deref().filter(|_| !joining).map(|at| {
+                    Alert::warning().child(format!(
+                        "Un accès administrateur a été changé depuis un autre poste (reçu le {}). Si ce n'est pas vous ni un \
+                         collègue autorisé, reprenez la main avec « Mot de passe perdu ? » et la clé de récupération.",
+                        format::date_time(at)
+                    ))
+                }))
                 .children(self.error.clone().map(|e| Alert::danger().child(e)))
                 .child(FormField::new("Identifiant").required().child(Input::new(&self.username)))
                 .child(FormField::new("Mot de passe").required().child(Input::new(&self.local_password).reveal_toggle()))

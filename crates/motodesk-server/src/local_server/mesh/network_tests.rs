@@ -400,3 +400,57 @@ async fn a_network_pc_pushes_from_a_cursor_not_everything_again() {
     let (next, _) = crate::local_server::sync_log::unpushed_lan_ops(&a.db, 200).await.unwrap();
     assert_eq!(next.len(), 1, "only the new change");
 }
+
+/// Someone with one PC's database file, and nothing else, can change accounts that then spread.
+/// The PCs that receive them say so.
+#[tokio::test]
+async fn an_access_changed_on_another_pc_is_said_until_an_administrator_has_seen_it() {
+    use crate::local_server::access_changes::{self, Kind as Change};
+
+    let (a, peer_a, _) = network_of_one().await;
+    crate::local_server::recovery_key::issue(&a).await.unwrap();
+    let b = shop().await;
+    join::join_network(&b, "camille", "mot de passe admin", std::slice::from_ref(&peer_a)).await.unwrap();
+    catchup::exchange_accounts(&b, &peer_a).await.unwrap();
+    for pc in [&a, &b] {
+        assert!(access_changes::pending(&pc.db).await.unwrap().is_empty(), "joining and catching up change nothing");
+    }
+
+    // B's database, edited by hand: `lea` made administrator, the administrator's password
+    // replaced by hers, the recovery key by another.
+    let later = (chrono::Utc::now() + Duration::minutes(5)).to_rfc3339();
+    for sql in [
+        "UPDATE local_accounts SET role = 'admin', updated_at = $1 WHERE username = 'lea'",
+        "UPDATE local_accounts SET password_hash = (SELECT password_hash FROM local_accounts WHERE username = 'lea'), updated_at = $1
+          WHERE username = 'camille'",
+        "UPDATE network_recovery SET key_hash = key_hash || 'x', updated_at = $1",
+    ] {
+        sqlx::query(sql).bind(&later).execute(&b.db).await.unwrap();
+    }
+    catchup::exchange_accounts(&b, &peer_a).await.unwrap();
+
+    let seen = access_changes::pending(&a.db).await.unwrap();
+    let mut what: Vec<(Change, &str)> = seen.iter().map(|change| (change.kind, change.name.as_str())).collect();
+    what.sort_by_key(|(_, name)| *name);
+    assert_eq!(what, vec![(Change::RecoveryKey, ""), (Change::AdminPassword, "camille"), (Change::AdminAdded, "lea")]);
+    assert!(access_changes::unseen_lockout(&a.db).await.unwrap().is_some(), "the sign-in screen warns");
+    assert!(access_changes::pending(&b.db).await.unwrap().is_empty(), "B is where it was done");
+    // Meeting again brings nothing new.
+    catchup::exchange_accounts(&b, &peer_a).await.unwrap();
+    assert_eq!(access_changes::pending(&a.db).await.unwrap().len(), 3);
+
+    let ids: Vec<String> = seen.iter().map(|change| change.id.clone()).collect();
+    access_changes::acknowledge(&a.db, "camille", &ids).await.unwrap();
+    assert!(access_changes::pending(&a.db).await.unwrap().is_empty());
+    assert!(access_changes::unseen_lockout(&a.db).await.unwrap().is_none());
+
+    // The other way round, asked of the PC that received nothing yet: a demotion.
+    sqlx::query("UPDATE local_accounts SET role = 'employee', updated_at = $1 WHERE username = 'lea'")
+        .bind((chrono::Utc::now() + Duration::minutes(10)).to_rfc3339())
+        .execute(&a.db)
+        .await
+        .unwrap();
+    catchup::exchange_accounts(&b, &peer_a).await.unwrap();
+    let on_b = access_changes::pending(&b.db).await.unwrap();
+    assert_eq!(on_b.iter().map(|change| (change.kind, change.name.as_str())).collect::<Vec<_>>(), vec![(Change::AdminRemoved, "lea")]);
+}

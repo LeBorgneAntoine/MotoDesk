@@ -8,7 +8,7 @@ use motodesk_client::fiscal::{ClosureKind, JournalQuery};
 use motodesk_client::import::schema::{self as import_schema, Mode};
 use motodesk_client::import::{self, transforms, ImportRequest, ImportResult};
 use motodesk_client::local_account::SetupPayload;
-use motodesk_client::network_accounts::{self, NetworkAccountPatch, NewNetworkAccount};
+use motodesk_client::network_accounts::{self, AccessChangeKind, NetworkAccountPatch, NewNetworkAccount};
 use motodesk_client::pos::{self, Checkout, PosDocument, PosPayment};
 use motodesk_client::products::{
     self, CategoryInput, ListQuery as ListProducts, ProductInput, Unit, VariantAttr, VariantInput,
@@ -22,7 +22,7 @@ use motodesk_client::{
     accounting, auth, background, backup, company, dashboard, data, fiscal, local_account, network, recovery, settings, sync, workshop, Client, Cloud, Local,
     TokenStore,
 };
-use motodesk_server::local_server::{loopback_api, test_support};
+use motodesk_server::local_server::{local_accounts, loopback_api, test_support};
 
 /// A client over a throwaway shop. The cloud address points nowhere: these calls are local.
 async fn client() -> Client {
@@ -781,6 +781,44 @@ async fn the_accounts_of_a_local_network_are_created_changed_and_removed() {
 
     network_accounts::delete(&api, &lea.id).await.unwrap();
     assert_eq!(network_accounts::list(&api).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn what_another_pc_changed_in_who_can_administer_is_read_and_marked_seen() {
+    let state = test_support::shop().await;
+    let (db, token) = (state.db.clone(), state.local_token.clone());
+    let store = TokenStore::in_dir(&state.data_dir);
+    let api = Client::new(Local::new(loopback_api(state), &token), Cloud::new("http://127.0.0.1:9"), store);
+    let password = "mot de passe admin".to_string();
+    let session = local_account::setup(
+        &api,
+        &SetupPayload { username: "camille".into(), password: password.clone(), confirm: password, force: true },
+    )
+    .await
+    .unwrap();
+    api.set_tokens(Some(session.bundle));
+    assert!(network_accounts::access_changes(&api).await.unwrap().is_empty());
+
+    // Another PC's accounts arrive: an administrator this one did not have, then the signed-in
+    // administrator demoted.
+    let hugo = local_accounts::new_account("hugo", "mot de passe hugo", "admin", None).await.unwrap();
+    local_accounts::merge_accounts(&db, vec![hugo.clone()]).await.unwrap();
+    let changes = network_accounts::access_changes(&api).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!((changes[0].kind, changes[0].name.as_str()), (AccessChangeKind::AdminAdded, "hugo"));
+    assert_eq!(local_account::warning(&api).await.unwrap().access_changed_at, None, "nobody is locked out by it");
+
+    let mut gone = hugo;
+    gone.deleted_at = Some("2099-01-01T00:00:00+00:00".into());
+    gone.updated_at = "2099-01-01T00:00:00+00:00".into();
+    local_accounts::merge_accounts(&db, vec![gone]).await.unwrap();
+    assert!(local_account::warning(&api).await.unwrap().access_changed_at.is_some());
+
+    let ids: Vec<String> = network_accounts::access_changes(&api).await.unwrap().into_iter().map(|change| change.id).collect();
+    assert_eq!(ids.len(), 2);
+    network_accounts::acknowledge_access_changes(&api, &ids).await.unwrap();
+    assert!(network_accounts::access_changes(&api).await.unwrap().is_empty());
+    assert_eq!(local_account::warning(&api).await.unwrap().access_changed_at, None);
 }
 
 #[tokio::test]

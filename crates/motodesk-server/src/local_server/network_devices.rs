@@ -277,8 +277,8 @@ pub async fn reconnect(
         if let Some(old) = &old {
             crate::local_server::shared_folder::rewrap_keys(&mut tx, old, &package.mesh_secret).await?;
         }
-        local_accounts::merge_into(&mut tx, package.accounts).await?;
-        crate::local_server::recovery_key::merge_into(&mut tx, package.recovery).await?;
+        local_accounts::merge_from_network(&mut tx, package.accounts).await?;
+        crate::local_server::recovery_key::merge_from_network(&mut tx, package.recovery).await?;
         merge_into(&mut tx, package.devices).await?;
         // Reconnecting a PC that had been removed (found again) is an administrator's say-so.
         sqlx::query("UPDATE network_devices SET removed_at = NULL, status_at = $2 WHERE device_id = $1")
