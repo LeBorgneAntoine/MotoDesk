@@ -455,16 +455,21 @@ impl Shell {
         let mut notices = Vec::new();
 
         // An invoice cannot be validated without its mandatory mentions: said before anyone
-        // has typed a whole document. Otherwise, once, that this PC could be a till.
+        // has typed a whole document. Otherwise, once, that this PC could be a till. Only an
+        // administrator can change either: an employee is offered no way into a locked screen,
+        // and is not told about the till at all.
         let till = PosState::global(cx).read(cx).config.enabled;
         let till_hint_dismissed = NoticesState::global(cx).read(cx).notices.till_hint_dismissed;
         if let Some(blocker) = self.profile.as_ref().and_then(ProfileCheck::blocker) {
-            notices.push(
-                Notification::new("fiscal.profile", Status::Warning, "Profil fiscal incomplet")
+            let notice = Notification::new("fiscal.profile", Status::Warning, "Profil fiscal incomplet");
+            notices.push(if is_admin {
+                notice
                     .body(format!("{blocker}. Complétez Paramètres › Légal & fiscal avant de valider une facture."))
-                    .action(go("Ouvrir les paramètres", router::SETTINGS, Some(("cat", "legal")))),
-            );
-        } else if !till && !till_hint_dismissed {
+                    .action(go("Ouvrir les paramètres", router::SETTINGS, Some(("cat", "legal"))))
+            } else {
+                notice.body(format!("{blocker}. Aucune facture ne peut être validée tant qu'un administrateur n'a pas complété Paramètres › Légal & fiscal."))
+            });
+        } else if is_admin && !till && !till_hint_dismissed {
             notices.push(
                 Notification::new("till.hint", Status::Info, "Caisse")
                     .body("Cet ordinateur n'est pas encore une caisse. Activez-la dans Paramètres › Caisse si vous encaissez au comptoir.")

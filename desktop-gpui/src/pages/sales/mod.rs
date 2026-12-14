@@ -23,6 +23,7 @@ use motodesk_ui::gpui::*;
 use motodesk_ui::*;
 
 use self::forms::{PaymentForm, SaleForm};
+use crate::auth::AuthStore;
 use crate::backend::ApiExt as _;
 use crate::format::{self, humanize_error};
 use crate::pages::lines::{LineEditor, LinesHost, percent};
@@ -640,9 +641,10 @@ impl SalesPage {
     fn ask_validate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.sale.as_ref().map(|sale| sale.id.clone()) else { return };
         let message = match self.profile.as_ref().and_then(ProfileCheck::blocker) {
-            Some(missing) => format!(
-                "Votre profil d'entreprise est incomplet : {missing}. Complétez Paramètres › Légal & fiscal, sinon la validation sera refusée."
-            ),
+            Some(missing) => {
+                let who = if AuthStore::global(cx).read(cx).is_admin() { "Complétez" } else { "Un administrateur doit compléter" };
+                format!("Votre profil d'entreprise est incomplet : {missing}. {who} Paramètres › Légal & fiscal, sinon la validation sera refusée.")
+            }
             None => "La validation attribue le numéro de facture, calcule les totaux et scelle le document dans le journal fiscal. Après cela il ne pourra plus être modifié ni supprimé : la seule correction possible sera un avoir.".to_string(),
         };
         let page = cx.entity();
