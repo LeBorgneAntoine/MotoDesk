@@ -208,8 +208,13 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
             "paid": sale.paid_cents,
             "outstanding": (!credit_note).then_some(sale.outstanding_cents),
             // Mandatory wording. Without the profile it still prints: a document short of one
-            // mention is better than no document.
-            "payment_terms": context.profile.map(|check| check.payment_terms_text.clone()).unwrap_or_else(|| format!("Paiement à {terms} jours.")),
+            // mention is better than no document. A credit note asks for no payment, so it sets
+            // no terms and threatens no penalty.
+            "payment_terms": if credit_note {
+                String::new()
+            } else {
+                context.profile.map(|check| check.payment_terms_text.clone()).unwrap_or_else(|| format!("Paiement à {terms} jours."))
+            },
             // Never beside VAT that is charged: a credit note of an invoice issued while the
             // business was subject to it still shows that VAT.
             "vat_exemption": profile
@@ -398,6 +403,24 @@ mod tests {
         assert_eq!(named(&sale(json!({}))), "Avoir sur la facture n° FA-2026-C1-00007 du 05/11/2026");
         let ticket = sale(json!({ "status": "receipt", "document_kind": "receipt", "reference": "TK-2026-C1-00002" }));
         assert_eq!(named(&ticket), "Avoir sur le ticket n° TK-2026-C1-00002 du 05/11/2026");
+    }
+
+    #[test]
+    fn a_credit_note_asks_for_no_payment() {
+        let profile = ProfileCheck { payment_terms_text: "Paiement à 45 jours. Pénalités de retard…".into(), ..Default::default() };
+        // With the shop's wording and without it.
+        for profile in [Some(&profile), None] {
+            let context = DocumentContext { shop: &json!({}), client: None, profile, corrected: None };
+            let credit = sale(json!({ "status": "credit_note", "document_kind": "credit_note" }));
+            let doc = document_data(&credit, &context, now())["doc"].clone();
+            assert_eq!((&doc["payment_terms"], &doc["due_date"], &doc["outstanding"]), (&json!(""), &json!(""), &Value::Null));
+            // Every other document keeps its terms.
+            for kind in ["invoice", "quote", "receipt"] {
+                let other = sale(json!({ "status": kind, "document_kind": kind }));
+                let terms = document_data(&other, &context, now())["doc"]["payment_terms"].clone();
+                assert!(terms.as_str().unwrap().starts_with("Paiement à "), "{kind}: {terms}");
+            }
+        }
     }
 
     #[test]
