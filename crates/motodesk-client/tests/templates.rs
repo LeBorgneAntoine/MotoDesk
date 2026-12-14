@@ -363,11 +363,17 @@ async fn a_printed_document_carries_its_mandatory_mentions() {
     }
     assert!(!page.contains("293 B"), "VAT is charged: nothing says it is not");
     assert!(!page.contains("Avoir sur"));
+    for text in ["Paiement à 30 jours", "escompte"] {
+        assert!(page.contains(text), "the invoice gives its payment terms, {text:?}:\n{page}");
+    }
 
     let note = sales::create_credit_note(&api, &invoice.id).await.unwrap();
     let page = page_text(&api, &note.id).await;
     let named = format!("Avoir sur la facture n° {number} du ");
     assert!(page.contains(&named), "the credit note says {named:?}:\n{page}");
+    for text in ["Paiement à", "escompte"] {
+        assert!(!page.contains(text), "a credit note sets no payment terms, {text:?}:\n{page}");
+    }
 
     // A business that may not charge VAT says why on what it issues from then on.
     settings::set(&api, "vat.is_subject", &serde_json::json!(false)).await.unwrap();
