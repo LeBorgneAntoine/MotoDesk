@@ -13,6 +13,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Deux réglages d'apparence disparaissent : les coins arrondis (tout est carré) et le flou.
 
 ### Ajouté
+- Mises à jour : l'application accepte aussi une clé de signature de secours, gardée hors ligne, pour pouvoir continuer à se mettre à jour si la clé principale est perdue.
 - « Aide » › « Licences des composants libres » : les licences de tout ce avec quoi Motodesk est construit (bibliothèques, police, icônes) accompagnent désormais l'application.
 - Clients professionnels : une fiche peut porter la raison sociale, le SIREN ou SIRET, le numéro de TVA et un contact ; la facture et le devis livrés les impriment.
 - Catégories de véhicules modifiables : dans Parc VN/VO, un administrateur ajoute, renomme et choisit l'icône de chaque catégorie (Moto, Vélo et Électrique au départ) ; les fiches véhicule et produit proposent la même liste. Une roue remplace la voiture comme icône des véhicules.

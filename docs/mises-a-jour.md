@@ -12,7 +12,7 @@ Motodesk prévient quand une nouvelle version existe, montre ce qu'elle apporte,
 ## Pourquoi on peut s'y fier
 
 1. **Origine** : l'adresse de recherche est fixée dans le programme (`motodesk_client::updates::ENDPOINT`) : les versions publiées de ce dépôt GitHub, en HTTPS. Un test refuse toute autre adresse et tout transport non sécurisé.
-2. **Signature** : chaque installateur est signé avec une clé privée que seul le mainteneur détient. La clé publique correspondante est **compilée dans l'application**. Un installateur dont la signature ne se vérifie pas n'est jamais lancé, d'où qu'il vienne : même un serveur compromis, ou un `latest.json` modifié, ne peut pas faire installer autre chose que ce que le mainteneur a signé. (Au pire, un `latest.json` modifié fait échouer la mise à jour ou en affiche de fausses notes, qui sont rendues sans HTML ni script.)
+2. **Signature** : chaque installateur est signé avec une clé privée que seul le mainteneur détient. Les clés publiques acceptées (celle qui signe les versions, et une de secours) sont **compilées dans l'application**. Un installateur dont aucune ne vérifie la signature n'est jamais lancé, d'où qu'il vienne : même un serveur compromis, ou un `latest.json` modifié, ne peut pas faire installer autre chose que ce que le mainteneur a signé. (Au pire, un `latest.json` modifié fait échouer la mise à jour ou en affiche de fausses notes, qui sont rendues sans HTML ni script.)
 3. **Pas de retour en arrière** : seule une version strictement plus récente que celle qui tourne est proposée.
 4. **Brouillon d'abord** : le workflow de publication crée une version *brouillon*, invisible des applications installées. Elle n'est proposée à personne tant que quelqu'un ne l'a pas relue et publiée.
 5. **La clé reste à l'écart de la construction** : dans le workflow *Release*, la compilation et les tests tournent sans la clé et sans droit d'écriture sur le dépôt. Une seconde tâche, courte, signe l'installateur et crée le brouillon ; n'y tournent que deux actions de GitHub et l'outil de publication (`tools/release`).
@@ -28,12 +28,27 @@ Ce que la signature **ne** remplace **pas** : la signature de code Windows (Auth
 4. Le workflow *Release* construit et teste (sans cache : compter plus long qu'une vérification ordinaire), puis signe l'installateur, écrit `latest.json` et crée la version **brouillon**. Si seule la dernière tâche échoue (mot de passe de la clé, par exemple), « Re-run failed jobs » la reprend sans reconstruire, pendant 7 jours.
 5. Relire le brouillon sur GitHub, télécharger l'installateur et l'essayer, puis **publier**. C'est cette publication qui rend la mise à jour visible aux applications installées. Un tag avec suffixe (`v1.2.0-rc.1`) est publié comme pré-version et jamais proposé.
 
-## La clé de signature
+## Les clés de signature
 
-- Elle se génère une seule fois, sur le poste du mainteneur : `cargo packager signer generate --path "$HOME\.motodesk\motodesk-updater.key"` (un mot de passe est demandé). C'est une clé minisign, au format de celle que produisait l'outillage Tauri : une clé déjà créée ainsi reste valable.
-- La **clé publique** (`.key.pub`) va dans `PUBLIC_KEY` de `crates/motodesk-client/src/updates.rs`. Elle n'est pas secrète.
-- La **clé privée** et son mot de passe vont dans les secrets du dépôt (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` : ils gardent le nom sous lequel ils ont été créés) **et** dans une sauvegarde hors ligne (gestionnaire de mots de passe). Ne jamais la committer.
-- **Perdue**, aucune installation existante ne peut plus être mise à jour automatiquement : il faudrait réinstaller à la main une version portant une nouvelle clé publique. **Divulguée**, quelqu'un pourrait signer de fausses mises à jour : même remède, plus vite.
+L'application accepte un installateur signé par **l'une des clés** de `crates/motodesk-client/src/updates/keys.rs` : la **clé de publication**, qui signe les versions, et la **clé de secours**, qui ne sert que si la première est perdue ou divulguée.
+
+- Chacune se génère une seule fois, sur le poste du mainteneur (un mot de passe est demandé, différent pour chacune) : `cargo packager signer generate --path "$HOME\.motodesk\motodesk-updater.key"` pour la première, `…\motodesk-updater-secours.key` pour la seconde. Ce sont des clés minisign, au format de celles que produisait l'outillage Tauri : une clé déjà créée ainsi reste valable.
+- Les **clés publiques** (le contenu des fichiers `.key.pub`) vont dans la liste de `keys.rs`. Elles ne sont pas secrètes.
+- La **clé de publication** privée et son mot de passe vont dans les secrets du dépôt (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` : ils gardent le nom sous lequel ils ont été créés) **et** dans une sauvegarde hors ligne (gestionnaire de mots de passe). GitHub ne rend jamais un secret : il ne tient pas lieu de sauvegarde.
+- La **clé de secours** privée et son mot de passe ne vont **que** hors ligne, ailleurs que la sauvegarde de la première (sinon les deux se perdent ensemble). Jamais dans GitHub. Elle permet de signer une mise à jour acceptée partout : la protéger autant que l'autre.
+- Ne jamais committer une clé privée.
+- `motodesk-release sign` refuse une clé dont la moitié publique n'est pas dans la liste : une version signée ainsi serait refusée par tous les postes.
+
+### Si la clé de publication est perdue ou divulguée
+
+1. Générer une nouvelle clé de secours.
+2. Dans `keys.rs`, retirer la clé perdue ou divulguée, garder l'ancienne clé de secours et ajouter la nouvelle.
+3. Remplacer les deux secrets du dépôt par l'ancienne clé de secours et son mot de passe.
+4. Publier une version.
+
+L'ancienne clé de secours **devient la clé de publication, et le reste**. Un poste n'est proposé que la dernière version : s'il en a manqué, il ne connaît que les clés d'avant, et refuserait une version signée avec une clé apparue depuis. En cas de divulgation, les postes qui n'ont pas pris la mise à jour acceptent encore la clé divulguée : le leur demander sans attendre.
+
+Une clé de secours perdue ou divulguée se remplace dans la liste à la version suivante. **Les deux clés privées perdues**, aucune installation ne peut plus être mise à jour automatiquement : il faudrait réinstaller à la main.
 
 ## Les actions des workflows
 

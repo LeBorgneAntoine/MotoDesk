@@ -9,10 +9,11 @@
 //!
 //! - `notes` cuts the section of that version out of the changelog: what users read before
 //!   they install.
-//! - `sign` writes `<installer.exe>.sig` with the maintainer's private key, read from
+//! - `sign` writes `<installer.exe>.sig` with a private key of the maintainer's, read from
 //!   `MOTODESK_SIGNING_PRIVATE_KEY` (and `MOTODESK_SIGNING_PRIVATE_KEY_PASSWORD`). The signature
 //!   records the version it was made for: installed copies refuse an installer announced under
-//!   another version, and one whose signature names none.
+//!   another version, and one whose signature names none. A key whose public half is not
+//!   compiled into the application signs nothing: no installed copy would accept the update.
 //! - `manifest` writes `latest.json`, the file installed copies read to learn that a newer
 //!   version exists. It needs no protection of its own: the worst a tampered manifest can do is
 //!   make an update fail.
@@ -20,13 +21,16 @@
 //!   dependencies: the text it carries (see `licences.rs`).
 
 mod licences;
+/// The keys the application trusts, read from the application's own source.
+#[path = "../../../crates/motodesk-client/src/updates/keys.rs"]
+mod update_keys;
 
 use std::io::Cursor;
 use std::path::Path;
 use std::process::ExitCode;
 
 use base64::Engine as _;
-use minisign::{SecretKey, SecretKeyBox};
+use minisign::{PublicKeyBox, SecretKey, SecretKeyBox, SignatureBox};
 
 /// The entry of the manifest the Windows installer goes under.
 const TARGET: &str = "windows-x86_64";
@@ -97,6 +101,25 @@ fn signature(installer: &[u8], key: &SecretKey, file_name: &str, version: &str, 
     Ok(base64(&signed.to_string()))
 }
 
+/// Which of `public_keys` made `signature`, counted from the first. None of them means an
+/// update every installed copy would refuse.
+fn key_that_signed(installer: &[u8], signature: &str, public_keys: &[&str]) -> Outcome<usize> {
+    let text = |encoded: &str| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).map_err(|error| format!("not base64: {error}"))?;
+        String::from_utf8(bytes).map_err(|_| "not text".to_string())
+    };
+    let signed = SignatureBox::from_string(&text(signature)?).map_err(|error| format!("not a signature: {error}"))?;
+    for (position, encoded) in public_keys.iter().enumerate() {
+        let key = PublicKeyBox::from_string(&text(encoded)?)
+            .and_then(PublicKeyBox::into_public_key)
+            .map_err(|error| format!("a public key of the application cannot be read: {error}"))?;
+        if minisign::verify(&key, &signed, Cursor::new(installer), true, false, false).is_ok() {
+            return Ok(position);
+        }
+    }
+    Err("the application does not trust this private key: its public half is not in crates/motodesk-client/src/updates/keys.rs".into())
+}
+
 /// `latest.json`: the version, its notes, and where its signed installer is.
 fn manifest(version: &str, installer_name: &str, signature: &str, repository: &str, notes: &str, published: &str) -> Outcome<String> {
     if !is_version(version) {
@@ -149,10 +172,12 @@ fn run(arguments: &[String]) -> Outcome<String> {
             let encoded = std::env::var("MOTODESK_SIGNING_PRIVATE_KEY").map_err(|_| "MOTODESK_SIGNING_PRIVATE_KEY is not set".to_string())?;
             let password = std::env::var("MOTODESK_SIGNING_PRIVATE_KEY_PASSWORD").unwrap_or_default();
             let key = private_key(&encoded, &password)?;
-            let signed = signature(&read(installer)?, &key, &file_name(installer)?, version, chrono::Utc::now().timestamp())?;
+            let bytes = read(installer)?;
+            let signed = signature(&bytes, &key, &file_name(installer)?, version, chrono::Utc::now().timestamp())?;
+            let which = key_that_signed(&bytes, &signed, update_keys::PUBLIC_KEYS)? + 1;
             let out = format!("{installer}.sig");
             write(&out, &signed)?;
-            Ok(format!("wrote {out}: signed as version {version}"))
+            Ok(format!("wrote {out}: signed as version {version}, with key {which} of {}", update_keys::PUBLIC_KEYS.len()))
         }
         ["manifest", version, installer, repository, notes, out] => {
             let signature = read_text(&format!("{installer}.sig")).map_err(|error| format!("{error} (run `sign` first)"))?;
@@ -206,19 +231,33 @@ mod tests {
         let (secret, public) = maintainer("mot de passe du mainteneur");
         let key = private_key(&secret, "mot de passe du mainteneur").unwrap();
         let signed = signature(INSTALLER, &key, "Motodesk_0.2.0_x64-setup.exe", "0.2.0", 1_790_000_000).unwrap();
-        assert_eq!(updates::verify(INSTALLER, &signed, &public, "0.2.0"), Ok(()));
+        let trusted = [public.as_str()];
+        assert_eq!(updates::verify(INSTALLER, &signed, &trusted, "0.2.0"), Ok(()));
 
         // Announced under another version, or changed by one byte: refused by the application.
-        assert!(matches!(updates::verify(INSTALLER, &signed, &public, "0.3.0"), Err(UpdateError::Signature(_))));
-        assert!(matches!(updates::verify(b"MZ another installer", &signed, &public, "0.2.0"), Err(UpdateError::Signature(_))));
+        assert!(matches!(updates::verify(INSTALLER, &signed, &trusted, "0.3.0"), Err(UpdateError::Signature(_))));
+        assert!(matches!(updates::verify(b"MZ another installer", &signed, &trusted, "0.2.0"), Err(UpdateError::Signature(_))));
 
         // The wrong password does not open the key; a key made without a password opens with none.
         assert!(private_key(&secret, "autre").is_err());
         assert!(private_key("pas une clé", "").is_err());
         let (open_secret, open_public) = maintainer("");
         let signed = signature(INSTALLER, &private_key(&open_secret, "").unwrap(), "setup.exe", "1.0.0-rc.1", 0).unwrap();
-        assert_eq!(updates::verify(INSTALLER, &signed, &open_public, "1.0.0-rc.1"), Ok(()));
+        assert_eq!(updates::verify(INSTALLER, &signed, &[open_public], "1.0.0-rc.1"), Ok(()));
         assert!(signature(INSTALLER, &key, "setup.exe", "bientôt", 0).is_err());
+    }
+
+    #[test]
+    fn a_key_the_application_does_not_trust_is_noticed_before_anything_is_released() {
+        let (secret, public) = maintainer("");
+        let (_, other) = maintainer("");
+        let signed = signature(INSTALLER, &private_key(&secret, "").unwrap(), "setup.exe", "0.2.0", 0).unwrap();
+        assert_eq!(key_that_signed(INSTALLER, &signed, &[&public, &other]), Ok(0));
+        assert_eq!(key_that_signed(INSTALLER, &signed, &[&other, &public]), Ok(1), "the spare counts as much");
+        assert!(key_that_signed(INSTALLER, &signed, &[&other]).is_err());
+        assert!(key_that_signed(INSTALLER, &signed, &[]).is_err());
+        // The application's own list can be read.
+        assert!(key_that_signed(INSTALLER, &signed, update_keys::PUBLIC_KEYS).unwrap_err().contains("does not trust"));
     }
 
     #[test]
