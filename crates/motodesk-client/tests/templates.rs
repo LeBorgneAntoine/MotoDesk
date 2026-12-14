@@ -381,8 +381,20 @@ async fn a_printed_document_carries_its_mandatory_mentions() {
     let invoice = sales::validate(&api, &draft.id).await.unwrap();
     let page = page_text(&api, &invoice.id).await;
     assert!(page.contains("TVA non applicable, art. 293 B du CGI."), "{page}");
+    // It says nothing else of VAT: no rate, no tax, no rate table, and one total.
+    let says = |page: &str, text: &str| page.lines().any(|line| line == text);
+    for text in ["TVA", "0 %", "PU HT", "Total HT", "Total TTC", "Taux de TVA", "Base HT", "Montant TVA"] {
+        assert!(!says(&page, text), "no {text:?} without VAT:\n{page}");
+    }
+    for text in ["PU", "Total", "40,00 €"] {
+        assert!(says(&page, text), "{text:?} is on it:\n{page}");
+    }
     // The note on the earlier invoice still shows the VAT it takes back, and nothing against it.
-    assert!(!page_text(&api, &note.id).await.contains("293 B"));
+    let page = page_text(&api, &note.id).await;
+    assert!(!page.contains("293 B"));
+    for text in ["TVA", "PU HT", "Total HT", "Total TTC", "Taux de TVA"] {
+        assert!(says(&page, text), "the credit note shows {text:?}:\n{page}");
+    }
 }
 
 #[tokio::test]

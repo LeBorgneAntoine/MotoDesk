@@ -185,6 +185,9 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
         shown.extend(business(client).map(|(key, value)| (key.to_string(), Value::String(value))));
     }
     let credit_note = sale.document_kind == "credit_note";
+    // A shop not subject to VAT that charged none shows no rate and no tax, only why. Not a
+    // credit note of an invoice issued while it was subject to it: that one still shows its VAT.
+    let exempt = profile.is_some_and(|profile| !profile.vat_subject) && sale.total_vat_cents.unwrap_or(0) == 0;
     data.insert("vehicle".into(), vehicle(sale, context.client));
     data.insert("items".into(), Value::Array(items(sale)));
     data.insert("vat_breakdown".into(), Value::Array(vat_breakdown(sale)));
@@ -215,12 +218,13 @@ pub fn document_data(sale: &Sale, context: &DocumentContext, now: DateTime<Local
             } else {
                 context.profile.map(|check| check.payment_terms_text.clone()).unwrap_or_else(|| format!("Paiement à {terms} jours."))
             },
-            // Never beside VAT that is charged: a credit note of an invoice issued while the
-            // business was subject to it still shows that VAT.
-            "vat_exemption": profile
-                .filter(|profile| !profile.vat_subject && sale.total_vat_cents.unwrap_or(0) == 0)
-                .map(|profile| profile.vat_exemption_text.clone())
-                .unwrap_or_default(),
+            // Never beside VAT that is charged.
+            "vat_exemption": profile.filter(|_| exempt).map(|profile| profile.vat_exemption_text.clone()).unwrap_or_default(),
+            // What a template shows of VAT depends on whether there is any to speak of: a
+            // condition (`| if`), and the two headings that change with it.
+            "vat_applies": if exempt { "" } else { "oui" },
+            "unit_price_label": if exempt { "PU" } else { "PU HT" },
+            "total_label": if exempt { "Total" } else { "Total TTC" },
             "corrects": correction(context.corrected),
         }),
     );
@@ -374,6 +378,21 @@ mod tests {
         assert_eq!(exemption(json!({ "total_vat_cents": 0 })), "TVA non applicable, art. 293 B du CGI");
         // Not beside VAT that the document does charge.
         assert_eq!(exemption(json!({})), "");
+
+        // Without VAT to speak of, a template is told to say nothing of it.
+        let said = |profile: Option<&ProfileCheck>, extra| {
+            let context = DocumentContext { shop: &json!({}), client: None, profile, corrected: None };
+            let doc = document_data(&sale(extra), &context, now())["doc"].clone();
+            [doc["vat_applies"].clone(), doc["unit_price_label"].clone(), doc["total_label"].clone()]
+        };
+        let without = [json!(""), json!("PU"), json!("Total")];
+        let with = [json!("oui"), json!("PU HT"), json!("Total TTC")];
+        assert_eq!(said(Some(&exempt), json!({ "total_vat_cents": 0 })), without);
+        assert_eq!(said(Some(&exempt), json!({})), with, "VAT it did charge is shown");
+        // A shop subject to VAT shows its rates, a line at 0 % included.
+        let subject = ProfileCheck { profile: CompanyProfile { vat_subject: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(said(Some(&subject), json!({ "total_vat_cents": 0 })), with);
+        assert_eq!(said(None, json!({ "total_vat_cents": 0 })), with);
     }
 
     #[test]

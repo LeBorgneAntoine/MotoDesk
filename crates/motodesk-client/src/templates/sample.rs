@@ -267,6 +267,9 @@ pub fn sample_data(kind: TemplateKind, shop: &Value, payment_terms_days: i64) ->
             "outstanding": if unpaid { total_ttc } else { 0 },
             "payment_terms": "Paiement à 30 jours. En cas de retard, pénalités égales à 3 fois le taux d'intérêt légal et indemnité forfaitaire de 40 € (C. com. art. L441-10 et D441-5).",
             "vat_exemption": "",
+            "vat_applies": "oui",
+            "unit_price_label": "PU HT",
+            "total_label": "Total TTC",
             "corrects": "",
         }),
     );
