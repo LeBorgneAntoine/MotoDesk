@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::interpolate::{bare_variable, format_value, interpolate, resolve, tokenize, Hint, Segment};
 use super::metrics::{line_height, text_width, wrap, PT_TO_MM};
-use super::schema::{Align, Element, Fit, Format, ImageEl, Kind, Layout, RectEl, TableEl, TextEl, Weight};
+use super::schema::{Align, Element, Fit, Format, ImageEl, Kind, Layout, RectEl, TableColumn, TableEl, TextEl, Weight};
 use super::variables::human_label;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +234,23 @@ fn cell(text: &str, (x, y, width, height): (f64, f64, f64, f64), style: CellStyl
     out.push(Shape::Text { x, y: y + (height - line_height(size)) / 2.0, text: line, size, bold, color });
 }
 
+/// Whether a header holds a condition (`{{doc.vat_applies | if}}`).
+fn is_conditional(header: &str) -> bool {
+    tokenize(header).iter().any(|segment| matches!(segment, Segment::Var { hint: Hint::If, .. }))
+}
+
 fn table_shapes(element: &Element, table: &TableEl, data: &Value, mode: Mode, page: usize, out: &mut Vec<Shape>) {
+    // On paper a column whose condition finds nothing is left out, and the others share its
+    // width; a table with none left is not drawn. The editor shows them all.
+    let columns: Vec<(&TableColumn, String)> = table
+        .columns
+        .iter()
+        .map(|column| (column, interpolate(&column.header, data)))
+        .filter(|(column, header)| mode == Mode::Edit || !header.is_empty() || !is_conditional(&column.header))
+        .collect();
+    if columns.is_empty() && !table.columns.is_empty() {
+        return;
+    }
     let all = table_rows(table, data);
     let per_page = if table.row_height > 0.0 { ((element.h - table.header_height) / table.row_height).floor().max(0.0) as usize } else { 0 };
     // A table that ended on an earlier page is not repeated empty.
@@ -245,17 +261,16 @@ fn table_shapes(element: &Element, table: &TableEl, data: &Value, mode: Mode, pa
     // With no row to show, the editor draws three empty ones so the table has a shape.
     let drawn = if rows.is_empty() && mode == Mode::Edit && page == 0 { 3.min(per_page) } else { rows.len() };
 
-    let total: f64 = table.columns.iter().map(|column| column.width_pct.max(0.0)).sum();
+    let total: f64 = columns.iter().map(|(column, _)| column.width_pct.max(0.0)).sum();
     let total = if total > 0.0 { total } else { 100.0 };
-    let widths: Vec<f64> = table.columns.iter().map(|column| element.w * column.width_pct.max(0.0) / total).collect();
+    let widths: Vec<f64> = columns.iter().map(|(column, _)| element.w * column.width_pct.max(0.0) / total).collect();
     let lefts: Vec<f64> = widths.iter().scan(element.x, |x, width| Some(std::mem::replace(x, *x + width))).collect();
     let (top, header_h, row_h, size) = (element.y, table.header_height, table.row_height, table.font_size);
 
     out.push(Shape::Rect { x: element.x, y: top, w: element.w, h: header_h, fill: Some(HEADER_FILL), stroke: None, dashed: false });
-    for (index, column) in table.columns.iter().enumerate() {
-        let header = interpolate(&column.header, data);
+    for (index, (column, header)) in columns.iter().enumerate() {
         let style = CellStyle { align: column.align.unwrap_or_default(), size, bold: true, color: HEADER_INK };
-        cell(&header, (lefts[index], top, widths[index], header_h), style, out);
+        cell(header, (lefts[index], top, widths[index], header_h), style, out);
     }
     for row in 0..drawn {
         let y = top + header_h + row as f64 * row_h;
@@ -263,7 +278,7 @@ fn table_shapes(element: &Element, table: &TableEl, data: &Value, mode: Mode, pa
             out.push(Shape::Rect { x: element.x, y, w: element.w, h: row_h, fill: Some(ZEBRA), stroke: None, dashed: false });
         }
         let Some(values) = rows.get(row) else { continue };
-        for (index, column) in table.columns.iter().enumerate() {
+        for (index, (column, _)) in columns.iter().enumerate() {
             let value = format_value(resolve(&column.binding, values), hint_of(column.format));
             let style = CellStyle { align: column.align.unwrap_or_default(), size, bold: false, color: INK };
             cell(&value, (lefts[index], y, widths[index], row_h), style, out);
@@ -483,6 +498,33 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert!(!texts(&pages[0]).iter().any(|text| text.starts_with("Page ")));
         assert!(!pages[0].shapes.iter().any(|shape| matches!(shape, Shape::Watermark { .. })));
+    }
+
+    #[test]
+    fn a_column_whose_condition_finds_nothing_leaves_its_room_to_the_others() {
+        let column = |header: &str, binding: &str| TableColumn { header: header.into(), binding: binding.into(), width_pct: 25.0, format: None, align: None };
+        let table = |columns| {
+            let mut element = Element::new_table(10.0, 10.0, 1);
+            element.w = 100.0;
+            element.kind = Kind::Table(TableEl { list_binding: "items".into(), columns, row_height: 7.0, header_height: 8.0, font_size: 8.0 });
+            Layout { elements: vec![element], ..Layout::default() }
+        };
+        let two = table(vec![column("Article", "a"), column("TVA{{doc.vat | if}}", "b")]);
+        let data = |vat: &str| json!({ "items": [{ "a": "Huile", "b": "20" }], "doc": { "vat": vat } });
+        let drawn = |layout: &Layout, data: &Value, mode| draw(layout, data, &Pictures::new(), mode, 0);
+        let separators = |drawing: &PageDrawing| drawing.shapes.iter().filter(|s| matches!(s, Shape::Line { x1, x2, .. } if x1 == x2)).count();
+
+        let shown = drawn(&two, &data("oui"), Mode::Print);
+        assert!(texts(&shown).contains(&"TVA") && texts(&shown).contains(&"20"));
+        assert_eq!(separators(&shown), 1);
+        let hidden = drawn(&two, &data(""), Mode::Print);
+        assert_eq!(texts(&hidden), ["Article", "Huile"]);
+        assert_eq!(separators(&hidden), 0, "the column left takes the whole table");
+        // The editor shows every column, whatever the sample says.
+        assert_eq!(separators(&drawn(&two, &data(""), Mode::Edit)), 1);
+        // With no column left, nothing of the table is drawn.
+        let conditional = table(vec![column("Taux{{doc.vat | if}}", "a")]);
+        assert!(drawn(&conditional, &data(""), Mode::Print).shapes.is_empty());
     }
 
     #[test]
