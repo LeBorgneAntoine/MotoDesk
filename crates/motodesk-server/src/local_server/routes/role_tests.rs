@@ -23,6 +23,8 @@ const FOR_ADMINISTRATORS: &[(&str, &str, &str)] = &[
     ("PUT", "/mesh/static-peers", r#"{"peers":["192.168.1.42:17301"]}"#),
     ("POST", "/api/sync/retry-refused", ""),
     ("POST", "/api/sync/restore-gap/dismiss", ""),
+    ("GET", "/api/network/access-changes", ""),
+    ("POST", "/api/network/access-changes/seen", r#"{"ids":[]}"#),
 ];
 
 /// Asks the cloud for everything when it is let through, so only refusals are tried.

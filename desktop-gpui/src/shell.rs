@@ -7,7 +7,7 @@ use chrono::Datelike as _;
 use motodesk_client::backup::{self, Reminder};
 use motodesk_client::fiscal::{self, ProfileCheck};
 use motodesk_client::network::{self, MeshStatus};
-use motodesk_client::network_accounts;
+use motodesk_client::network_accounts::{self, AccessChange, AccessChangeKind};
 use motodesk_client::recovery;
 use motodesk_client::settings;
 use motodesk_client::sync::{self, SyncStatus};
@@ -103,6 +103,8 @@ pub struct Shell {
     recovery_missing: bool,
     /// A PC was removed from the network since the signed-in administrator chose their password.
     password_outdated: bool,
+    /// What another PC changed in who can administer, not yet seen on this one.
+    access_changes: Vec<AccessChange>,
     /// The screen the notices were last read for: they are read again when it changes.
     noticed_for: SharedString,
     /// The menus of the screen shown, as last drawn: what a pressed shortcut is looked up in.
@@ -112,6 +114,29 @@ pub struct Shell {
     watched_page: SharedString,
     _page_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One line for each thing changed, the latest time of each, then what to do about it.
+fn access_changes_message(changes: &[AccessChange]) -> String {
+    let mut lines: Vec<(AccessChangeKind, &str, &str)> = Vec::new();
+    for change in changes {
+        match lines.iter_mut().find(|(kind, name, _)| *kind == change.kind && *name == change.name) {
+            Some(line) => line.2 = &change.at,
+            None => lines.push((change.kind, &change.name, &change.at)),
+        }
+    }
+    let mut message = String::new();
+    for (kind, name, at) in lines {
+        let what = match kind {
+            AccessChangeKind::AdminAdded => format!("« {name} » est maintenant administrateur"),
+            AccessChangeKind::AdminRemoved => format!("« {name} » n'est plus administrateur actif"),
+            AccessChangeKind::AdminPassword => format!("Le mot de passe de « {name} » a été changé"),
+            AccessChangeKind::RecoveryKey => "La clé de récupération a été remplacée".to_string(),
+        };
+        message.push_str(&format!("{what} (reçu le {}).\n", format::date_time(at)));
+    }
+    message.push_str("Si personne d'autorisé ne l'a fait, corrigez-le dans Employés et changez les mots de passe.");
+    message
 }
 
 /// « Une journée d'activité n'est pas clôturée (la plus ancienne : 20/11/2026). … »
@@ -160,6 +185,7 @@ impl Shell {
                 let alive = this.update(cx, |this, cx| {
                     this.refresh_sync(cx);
                     this.refresh_mesh(cx);
+                    this.refresh_access_changes(cx);
                     this.refresh_restore_gap(cx);
                 });
                 if alive.is_err() {
@@ -202,6 +228,7 @@ impl Shell {
             backup_note: None,
             recovery_missing: false,
             password_outdated: false,
+            access_changes: Vec::new(),
             noticed_for: SharedString::default(),
             menus: Vec::new(),
             watched_page: SharedString::default(),
@@ -355,6 +382,7 @@ impl Shell {
             },
         );
         self.refresh_backup_note(cx);
+        self.refresh_access_changes(cx);
         if !is_local {
             self.recovery_missing = false;
             self.password_outdated = false;
@@ -376,6 +404,34 @@ impl Shell {
                 this.recovery_missing = status.is_ok_and(|status| !status.exists || !status.confirmed);
                 cx.notify();
             },
+        );
+    }
+
+    /// What another PC changed in who can administer. They arrive with the catch-up, at any
+    /// moment, so they are asked for as often as the sync state.
+    fn refresh_access_changes(&mut self, cx: &mut Context<Self>) {
+        let auth = AuthStore::global(cx).read(cx);
+        if !auth.is_admin() || !auth.is_local() {
+            self.access_changes.clear();
+            return;
+        }
+        cx.api(
+            |client| async move { network_accounts::access_changes(&client).await },
+            |this, changes, cx| {
+                if let Ok(changes) = changes {
+                    this.access_changes = changes;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn acknowledge_access_changes(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = std::mem::take(&mut self.access_changes).into_iter().map(|change| change.id).collect();
+        cx.notify();
+        cx.api(
+            |client| async move { network_accounts::acknowledge_access_changes(&client, &ids).await },
+            |this, _, cx| this.refresh_access_changes(cx),
         );
     }
 
@@ -484,6 +540,20 @@ impl Shell {
                 Notification::new("network.recovery-key", Status::Warning, "Clé de récupération à noter")
                     .body("Sans elle, un mot de passe administrateur perdu bloque les comptes pour de bon.")
                     .action(go("Créer la clé", router::EMPLOYEES, None)),
+            );
+        }
+        if !self.access_changes.is_empty() && is_admin {
+            let shell = shell.clone();
+            notices.push(
+                Notification::new("network.access-changes", Status::Warning, "Accès administrateur modifiés depuis un autre poste")
+                    .body(access_changes_message(&self.access_changes))
+                    .action(go("Ouvrir les employés", router::EMPLOYEES, None).primary())
+                    .action(
+                        Action::new("J'ai vu", move |_, cx| {
+                            let _ = shell.update(cx, |this, cx| this.acknowledge_access_changes(cx));
+                        })
+                        .keeps_open(),
+                    ),
             );
         }
         if self.password_outdated {
@@ -836,6 +906,24 @@ impl Render for Shell {
 
 #[cfg(test)]
 mod tests {
+    use motodesk_client::network_accounts::{AccessChange, AccessChangeKind};
+
+    #[test]
+    fn access_changes_are_told_one_line_each() {
+        let change = |kind, name: &str, at: &str| AccessChange { id: at.into(), kind, name: name.into(), at: at.into() };
+        let message = super::access_changes_message(&[
+            change(AccessChangeKind::AdminPassword, "camille", "2026-11-18"),
+            change(AccessChangeKind::AdminAdded, "lea", "2026-11-19"),
+            change(AccessChangeKind::AdminPassword, "camille", "2026-11-20"),
+            change(AccessChangeKind::RecoveryKey, "", "2026-11-20"),
+        ]);
+        let lines: Vec<&str> = message.lines().collect();
+        assert_eq!(lines.len(), 4, "{message}");
+        assert_eq!(lines[0], "Le mot de passe de « camille » a été changé (reçu le 20/11/2026).");
+        assert_eq!(lines[1], "« lea » est maintenant administrateur (reçu le 19/11/2026).");
+        assert_eq!(lines[2], "La clé de récupération a été remplacée (reçu le 20/11/2026).");
+    }
+
     #[test]
     fn late_closures_are_counted_and_the_oldest_named() {
         let one = super::late_closures_message(&["2026-11-20".to_string()]);

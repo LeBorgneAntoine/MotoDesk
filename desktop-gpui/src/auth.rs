@@ -32,6 +32,8 @@ pub struct AuthStore {
     pub access_mode: AccessMode,
     /// What this PC says about itself, once the service has answered.
     pub local_status: Option<LocalStatus>,
+    /// When another PC changed an administrator's access, if no administrator has seen it here.
+    pub access_changed_at: Option<String>,
     access_chosen: bool,
 }
 
@@ -54,6 +56,7 @@ impl AuthStore {
             last_bootstrap: None,
             access_mode: AccessMode::Online,
             local_status: None,
+            access_changed_at: None,
             access_chosen: false,
         });
         cx.set_global(GlobalAuth(store));
@@ -93,6 +96,15 @@ impl AuthStore {
 
     /// Ask the service what this PC is, and settle the switch accordingly.
     pub fn refresh_access(&mut self, cx: &mut Context<Self>) {
+        cx.api(
+            |client| async move { local_account::warning(&client).await },
+            |this, warning, cx| {
+                if let Ok(warning) = warning {
+                    this.access_changed_at = warning.access_changed_at;
+                    cx.notify();
+                }
+            },
+        );
         cx.api(
             |client| async move { local_account::status(&client).await },
             |this, status, cx| {

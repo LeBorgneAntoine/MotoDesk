@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::local_server::auth_guard::AdminUser;
 use crate::local_server::error::{LocalError, LocalResult};
-use crate::local_server::{network_devices, recovery_key};
+use crate::local_server::{access_changes, network_devices, recovery_key};
 use crate::local_server::local_accounts::{self, AccountPatch, AccountView, NewAccount};
 use crate::local_server::state::SharedState;
 
@@ -19,6 +19,8 @@ pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/api/network/accounts", get(list).post(create))
         .route("/api/network/accounts/:id", patch(update).delete(remove))
+        .route("/api/network/access-changes", get(changes))
+        .route("/api/network/access-changes/seen", post(changes_seen))
         .route("/api/network/recovery", get(recovery_status).post(recovery_issue))
         .route("/api/network/recovery/confirm", post(recovery_confirm))
         .route("/api/network/devices", get(devices))
@@ -42,6 +44,29 @@ async fn devices(State(state): State<SharedState>, _admin: AdminUser) -> LocalRe
             .map(|device| DeviceView { this_pc: device.device_id == me, device })
             .collect(),
     ))
+}
+
+/// What another PC changed in who can administer, until an administrator has seen it.
+async fn changes(
+    State(state): State<SharedState>,
+    _admin: AdminUser,
+) -> LocalResult<Json<Vec<access_changes::AccessChange>>> {
+    Ok(Json(access_changes::pending(&state.db).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct SeenInput {
+    /// The changes that were shown: one that arrived since stays.
+    ids: Vec<String>,
+}
+
+async fn changes_seen(
+    State(state): State<SharedState>,
+    admin: AdminUser,
+    Json(input): Json<SeenInput>,
+) -> LocalResult<StatusCode> {
+    access_changes::acknowledge(&state.db, &admin.user_id, &input.ids).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove_device(

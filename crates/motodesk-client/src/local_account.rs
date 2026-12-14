@@ -50,6 +50,18 @@ pub async fn status(client: &Client) -> ApiResult<LocalStatus> {
     client.call(Method::GET, "/api/auth/local/status").public().send().await
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LocalWarning {
+    /// When another PC changed an administrator's access here, unseen since.
+    #[serde(default)]
+    pub access_changed_at: Option<String>,
+}
+
+/// What the sign-in screen warns about.
+pub async fn warning(client: &Client) -> ApiResult<LocalWarning> {
+    client.call(Method::GET, "/api/auth/local/warning").public().send().await
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SetupPayload {
     pub username: String,

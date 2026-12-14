@@ -5,7 +5,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::state::SharedState;
@@ -19,6 +19,7 @@ pub fn router() -> Router<SharedState> {
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/local/status", get(local_status))
+        .route("/local/warning", get(local_warning))
         .route("/local/setup", post(local_setup))
         .route("/local/login", post(local_login))
         .route("/local/recover", post(local_recover))
@@ -216,6 +217,19 @@ async fn local_status(
     State(state): State<SharedState>,
 ) -> LocalResult<Json<crate::local_server::local_accounts::LocalStatus>> {
     Ok(Json(crate::local_server::local_accounts::status(&state.db).await?))
+}
+
+#[derive(Debug, Serialize)]
+struct LocalWarning {
+    /// When another PC changed an administrator's access here, unseen since.
+    access_changed_at: Option<String>,
+}
+
+/// What the sign-in screen warns about: an administrator whose password was replaced from
+/// another PC is signed out and cannot read the notice inside.
+async fn local_warning(State(state): State<SharedState>) -> LocalResult<Json<LocalWarning>> {
+    let access_changed_at = crate::local_server::access_changes::unseen_lockout(&state.db).await?;
+    Ok(Json(LocalWarning { access_changed_at }))
 }
 
 #[derive(Debug, Deserialize)]

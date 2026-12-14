@@ -81,3 +81,38 @@ pub async fn update(client: &Client, id: &str, patch: &NetworkAccountPatch) -> A
 pub async fn delete(client: &Client, id: &str) -> ApiResult<()> {
     client.call(Method::DELETE, format!("/api/network/accounts/{id}")).public().done().await
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessChangeKind {
+    AdminAdded,
+    AdminRemoved,
+    AdminPassword,
+    RecoveryKey,
+}
+
+/// Something another PC of the network changed in who can administer, not yet seen here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AccessChange {
+    pub id: String,
+    pub kind: AccessChangeKind,
+    /// The account's username; empty for the recovery key.
+    #[serde(default)]
+    pub name: String,
+    /// When this PC received it.
+    pub at: String,
+}
+
+pub async fn access_changes(client: &Client) -> ApiResult<Vec<AccessChange>> {
+    client.call(Method::GET, "/api/network/access-changes").public().send().await
+}
+
+/// An administrator has seen these.
+pub async fn acknowledge_access_changes(client: &Client, ids: &[String]) -> ApiResult<()> {
+    client
+        .call(Method::POST, "/api/network/access-changes/seen")
+        .public()
+        .json(&serde_json::json!({ "ids": ids }))
+        .done()
+        .await
+}

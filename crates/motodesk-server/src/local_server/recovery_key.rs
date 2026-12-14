@@ -22,6 +22,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::local_server::access_changes;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::local_accounts;
 use crate::local_server::state::SharedState;
@@ -107,9 +108,29 @@ fn next_stamp(previous: Option<&Stored>) -> String {
 /// Take a peer's copy if it is newer. Returns whether it changed anything.
 pub async fn merge(db: &SqlitePool, incoming: Option<Stored>) -> LocalResult<bool> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let changed = merge_into(&mut tx, incoming).await?;
+    let changed = merge_from_network(&mut tx, incoming).await?;
     tx.commit().await?;
     Ok(changed)
+}
+
+/// [`merge_into`] for a PC already on the network: another key than the one held is written down
+/// for this PC's administrators (`access_changes`).
+pub(crate) async fn merge_from_network(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    incoming: Option<Stored>,
+) -> LocalResult<bool> {
+    let before = held_hash(tx).await?;
+    let changed = merge_into(tx, incoming).await?;
+    if changed && held_hash(tx).await? != before {
+        access_changes::record(tx, access_changes::Kind::RecoveryKey, None, "").await?;
+    }
+    Ok(changed)
+}
+
+async fn held_hash(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> LocalResult<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT key_hash FROM network_recovery WHERE id = 1")
+        .fetch_optional(&mut **tx)
+        .await?)
 }
 
 /// [`merge`] as part of a larger change (joining a network).

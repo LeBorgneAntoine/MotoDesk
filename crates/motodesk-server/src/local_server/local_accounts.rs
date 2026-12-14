@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use crate::local_server::access_changes;
 use crate::local_server::error::{LocalError, LocalResult};
 use crate::local_server::network_devices;
 use crate::local_server::state::SharedState;
@@ -314,10 +315,14 @@ async fn live_accounts<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(execu
 
 /// Every account, tombstones included: this is what is replicated.
 pub async fn all_accounts(db: &SqlitePool) -> LocalResult<Vec<Account>> {
+    every_account(db).await
+}
+
+async fn every_account<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite>>(executor: E) -> LocalResult<Vec<Account>> {
     Ok(sqlx::query_as::<_, Account>(&format!(
         "SELECT {ACCOUNT_COLUMNS} FROM local_accounts ORDER BY created_at, id"
     ))
-    .fetch_all(db)
+    .fetch_all(executor)
     .await?)
 }
 
@@ -343,8 +348,26 @@ fn plausible(a: &Account) -> bool {
 /// than allowed to shadow it. Returns how many accounts changed here.
 pub async fn merge_accounts(db: &SqlitePool, incoming: Vec<Account>) -> LocalResult<usize> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let changed = merge_into(&mut tx, incoming).await?;
+    let changed = merge_from_network(&mut tx, incoming).await?;
     tx.commit().await?;
+    Ok(changed)
+}
+
+/// [`merge_into`] for a PC already on the network: what the merge changes in who can administer
+/// is written down for this PC's administrators (`access_changes`). A PC joining the network has
+/// nothing to compare with, and uses `merge_into`.
+pub(crate) async fn merge_from_network(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    incoming: Vec<Account>,
+) -> LocalResult<usize> {
+    let before = every_account(&mut **tx).await?;
+    let changed = merge_into(tx, incoming).await?;
+    if changed > 0 {
+        let after = every_account(&mut **tx).await?;
+        for (kind, account) in access_changes::between(&before, &after) {
+            access_changes::record(tx, kind, Some(&account.id), &account.username).await?;
+        }
+    }
     Ok(changed)
 }
 
