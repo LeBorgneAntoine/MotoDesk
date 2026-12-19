@@ -48,13 +48,6 @@ fn level_value(level: DataAccess) -> &'static str {
     LEVELS.iter().find(|(_, _, known)| *known == level).map_or("off", |(value, _, _)| value)
 }
 
-fn level_explained(level: DataAccess) -> &'static str {
-    match level {
-        DataAccess::Off => "Le modèle ne voit que la conversation.",
-        DataAccess::Protected => "Le modèle lit clients, paiements et ventes. Noms, téléphones, e-mails, adresses et notes sont remplacés par des repères avant l'envoi ; montants, dates et références partent tels quels.",
-        DataAccess::Full => "Le modèle lit les données telles quelles : noms et coordonnées de vos clients sont envoyés à OpenRouter et au fournisseur du modèle.",
-    }
-}
 
 fn shown_choice(default_model: &str, custom_slug: &str) -> (String, String) {
     if !custom_slug.trim().is_empty() {
@@ -378,7 +371,7 @@ impl Render for AssistantSettings {
             .when_some(access, |this, access| {
                 this.child(
                     FormField::new("Données de l'atelier")
-                        .hint(level_explained(access.level))
+                        .hint(access.level.explained())
                         .child(Select::new(&self.data).disabled(!is_admin)),
                 )
                 .child(

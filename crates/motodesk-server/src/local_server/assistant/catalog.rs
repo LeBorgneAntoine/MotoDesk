@@ -534,6 +534,45 @@ pub fn describe(shop: &[Category]) -> String {
 mod tests {
     use super::*;
 
+    /// What protected mode leaves in clear among the texts and the names of records. A text field
+    /// added to the catalog must be put here on purpose: if it can name someone, mark it `personal`.
+    #[test]
+    fn what_protected_mode_leaves_in_clear_has_been_chosen() {
+        let mut clear: Vec<String> = DATASETS
+            .iter()
+            .flat_map(|dataset| {
+                dataset
+                    .fields
+                    .iter()
+                    .filter(|field| field.personal.is_none() && matches!(field.kind, Kind::Text | Kind::Record(_)))
+                    .map(move |field| format!("{}.{}", dataset.name, field.name))
+            })
+            .collect();
+        clear.sort();
+        // Document references, product and vehicle names, brands, categories, SKUs and file types:
+        // the shop's catalogue and numbering, not people.
+        assert_eq!(
+            clear,
+            [
+                "payments.document",
+                "products.brand",
+                "products.category",
+                "products.product",
+                "products.sku",
+                "sale_lines.document",
+                "sale_lines.product",
+                "sales.reference",
+                "shared_files.type",
+                "stock_movements.product",
+                "vehicles.make",
+                "vehicles.model",
+                "vehicles.vehicle",
+                "workshop_orders.invoice",
+                "workshop_orders.vehicle",
+            ]
+        );
+    }
+
     #[test]
     fn every_default_column_is_a_field_and_every_record_is_shown_by_something() {
         for dataset in DATASETS {

@@ -64,7 +64,7 @@ L'interface est en français et ciblée sur Windows 10 et 11.
 | **Caisse** | Mode comptoir tactile : douchette, espèces, carte, chèque, attente, clôture à l'aveugle, ticket de caisse. |
 | **Comptabilité** | Journaux, récapitulatif de TVA, balance âgée, export FEC, clôtures journalières, mensuelles et annuelles, archives, contrôle d'intégrité. |
 | **Import** | Assistant d'import CSV (clients, produits, catégories, véhicules, ventes) et reprise en masse depuis l'ancien logiciel du magasin. |
-| **Assistant** | Assistant conversationnel optionnel : il répond sur vos clients, paiements et ventes par des tableaux et des indicateurs remplis depuis la base, noms et coordonnées gardés sur le poste en mode protégé ; il ne crée ou ne modifie une fiche qu'après votre confirmation. Nécessite votre propre clé OpenRouter. |
+| **Assistant** | Assistant conversationnel optionnel : il répond sur l'atelier (clients, paiements, ventes, véhicules, articles, stock, ordres de réparation, fournisseurs) par des tableaux et des indicateurs remplis depuis la base ; il ne crée ou ne modifie une fiche qu'après votre confirmation. Il passe par internet avec votre propre clé OpenRouter, et rien n'est envoyé avant qu'un administrateur ait choisi : voir [ce qui sort du poste](docs/assistant/ARCHITECTURE.md#ce-qui-sort-du-poste). |
 | **Équipe** | Comptes employés, rôles, invitations. |
 | **Sauvegarde** | Sauvegardes chiffrées automatiques ou manuelles, restauration sur un nouvel ordinateur. |
 
@@ -111,6 +111,7 @@ Le journal d'un historique repris depuis un ancien logiciel n'est **pas** recons
 - **Secrets** (jetons de session, secret du réseau local, clés de signature des caisses, mot de passe de sauvegarde) rangés dans le trousseau du système (Gestionnaire d'identifiants Windows). À défaut de trousseau, les clés de signature restent dans la base : la chaîne est préservée, mais la signature n'est plus une preuve indépendante.
 - **Sauvegardes** `.mgbak` chiffrées (AES-256-GCM, clé dérivée du mot de passe par PBKDF2) contenant la base, les archives fiscales et les clés de signature.
 - **Données locales** : `%APPDATA%\com.motodesk.app\` (base `local.db`, sauvegardes, archives).
+- **Assistant (optionnel)** : aucun envoi avant le choix d'un administrateur, poste par poste. La conversation part chez OpenRouter, puis chez le fournisseur du modèle ; les données de l'atelier seulement si le choix l'autorise. En mode protégé, noms et coordonnées sont remplacés par des repères : c'est une pseudonymisation, pas une anonymisation, et montants, prix d'achat, stock et dates partent tels quels. Détail : [`docs/assistant/ARCHITECTURE.md`](docs/assistant/ARCHITECTURE.md#ce-qui-sort-du-poste).
 - **Signaler une faille** : n'ouvrez pas de ticket public. Utilisez le signalement privé de vulnérabilités de GitHub (onglet *Security* du dépôt).
 
 ## Démarrage rapide

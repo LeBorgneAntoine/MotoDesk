@@ -43,7 +43,10 @@ Composer (interface)
 
 À OpenRouter, puis au fournisseur du modèle : les messages, la suite de la conversation, la
 consigne, la description des outils et les résultats que le modèle peut lire. Chaque requête
-demande `provider.data_collection = "deny"`.
+demande `provider.data_collection = "deny"` : OpenRouter n'y route que des fournisseurs qui, d'après
+lui, ne collectent pas les données. C'est une déclaration de ces fournisseurs, que l'application ne
+vérifie pas, et elle ne dit rien de ce qu'OpenRouter garde lui-même. `zdr` (aucune conservation de
+ce qui est envoyé) n'est pas demandé : il restreindrait le choix des modèles.
 
 **Rien n'est envoyé avant qu'un administrateur ait choisi**, sur l'écran de l'assistant, après avoir
 lu ce qui part. La route de conversation le refuse elle-même. Le choix est un fichier du poste
@@ -61,11 +64,18 @@ L'assistant peut aussi être désactivé. Les outils ne sont offerts que si quel
 `[téléphone 1]`… La même valeur garde le même repère dans toute la conversation
 (`assistant_tokens`), pour que le modèle puisse y revenir dans un filtre. Ce qu'il écrit est
 retraduit avant l'écran, y compris au fil de l'eau. Ce que la personne **tape** part tel quel. Les
-montants, les dates et les références partent tels quels. Le modèle reçoit dans les messages
+montants, les dates, les références, les prix d'achat, le stock et les marques et modèles de
+véhicules partent tels quels. Le modèle reçoit dans les messages
 suivants ses propres mots avec les repères (`assistant_messages.model_content`), jamais le texte
 affiché. Une réponse écrite en accès complet n'est plus renvoyée si l'accès est réduit.
 
 Chaque réponse garde exactement ce qui a été envoyé et son coût : « Ce qui a été envoyé ».
+
+C'est une pseudonymisation, pas une anonymisation : les repères évitent d'envoyer les noms, mais un
+montant, une date ou un véhicule peuvent encore désigner quelqu'un pour qui connaît l'atelier. Les
+écrans le disent avant le premier message (`WHERE_IT_GOES`, `WHAT_IT_MAY_READ` et
+`DataAccess::explained` dans `motodesk-client/src/assistant.rs`) ; le catalogue d'un champ texte
+laissé en clair est gardé par le test `what_protected_mode_leaves_in_clear_has_been_chosen`.
 
 ## Les données
 
