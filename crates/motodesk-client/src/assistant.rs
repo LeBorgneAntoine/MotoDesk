@@ -86,6 +86,42 @@ impl Access {
     }
 }
 
+// What the screens tell about what leaves the PC. It says what the service does (`assistant/mask.rs`
+// and `assistant/catalog.rs` in the server, and « Ce qui sort du poste » in
+// `docs/assistant/ARCHITECTURE.md`): change one, change the others.
+
+/// What protected mode puts a placeholder in place of. One list for every screen that says it.
+macro_rules! replaced_by_placeholders {
+    () => {
+        "noms, téléphones, e-mails, adresses, notes, contacts, plaques, numéros de série, SIREN et numéros de TVA, fournisseurs, mécaniciens et noms de fichiers"
+    };
+}
+
+/// Where a conversation goes, and what is known of what becomes of it there.
+pub const WHERE_IT_GOES: &str = "Vos messages et la suite de la conversation sont envoyés à OpenRouter, puis au fournisseur du modèle choisi. Chaque requête demande des fournisseurs qui, selon OpenRouter, ne collectent pas les données ; Motodesk ne peut pas le vérifier.";
+
+/// What the model may read of the shop, before anything has been chosen.
+pub const WHAT_IT_MAY_READ: &str = concat!(
+    "Pour répondre sur votre atelier, l'assistant peut aussi lire vos clients, paiements, ventes, véhicules, articles, mouvements de stock, ordres de réparation, fournisseurs et noms de fichiers partagés. En mode protégé, ce qui touche à une personne (",
+    replaced_by_placeholders!(),
+    ") est remplacé par des repères avant l'envoi. Tout le reste part tel quel : montants, prix d'achat, stock, dates, références, marques et modèles, comme ce que vous tapez vous-même. Les repères évitent d'envoyer les noms ; ils ne rendent pas les données anonymes."
+);
+
+impl DataAccess {
+    /// What the model reads at this level, as a line under the choice.
+    pub fn explained(self) -> &'static str {
+        match self {
+            DataAccess::Off => "Le modèle ne voit que la conversation.",
+            DataAccess::Protected => concat!(
+                "Le modèle lit les données de l'atelier. Sont remplacés par des repères avant l'envoi : ",
+                replaced_by_placeholders!(),
+                ". Tout le reste (montants, prix d'achat, stock, dates, références, marques, modèles) part tel quel."
+            ),
+            DataAccess::Full => "Le modèle lit les données de l'atelier telles quelles, noms et coordonnées de vos clients compris : tout est envoyé à OpenRouter et au fournisseur du modèle.",
+        }
+    }
+}
+
 pub async fn access(client: &Client) -> ApiResult<Access> {
     client.get("/api/assistant/access").await
 }

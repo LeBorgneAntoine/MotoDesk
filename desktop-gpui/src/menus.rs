@@ -58,7 +58,7 @@ La cloche, en haut de la fenêtre, signale ce qui demande votre attention.";
 
 /// One line for each screen of the rail, under the name the rail gives it.
 const SCREENS: &str = "- **Tableau de bord** — les chiffres du moment et l'activité récente.\n\
-- **Assistant** — des questions sur l'atelier, et des changements proposés que vous confirmez. Il lui faut internet et une clé OpenRouter (Paramètres › Assistant). Vos questions partent chez OpenRouter ; les données de l'atelier, seulement si le réglage « Données de l'atelier » l'autorise.\n\
+- **Assistant** — des questions sur l'atelier, et des changements proposés que vous confirmez. Il lui faut internet et une clé OpenRouter (Paramètres › Assistant). Vos questions partent chez OpenRouter ; les données de l'atelier, seulement si le réglage « Données de l'atelier » l'autorise, et en mode protégé les noms et coordonnées sont remplacés par des repères (montants, prix d'achat et stock partent tels quels).\n\
 - **Clients & Véhicules** — particuliers et professionnels, avec leurs véhicules.\n\
 - **L'Atelier** — les ordres de réparation : En attente, En cours, Prêt. Un ordre passe à Facturé quand sa facture est validée.\n\
 - **Parc VN/VO** — les véhicules à vendre, neufs et d'occasion.\n\

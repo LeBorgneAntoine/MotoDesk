@@ -850,8 +850,8 @@ impl AssistantPage {
         let card = Alert::warning().title("Avant le premier message").child(
             col()
                 .gap(m.space_2)
-                .child("Vos messages et la suite de la conversation sont envoyés à OpenRouter, puis au fournisseur du modèle choisi. Seuls des fournisseurs qui ne gardent pas les échanges pour entraîner leurs modèles sont sollicités.")
-                .child("Pour répondre sur votre atelier, l'assistant peut aussi lire vos clients, paiements et ventes. En mode protégé, les noms, téléphones, e-mails, adresses et notes sont remplacés par des repères avant l'envoi ; les montants, dates et références partent tels quels, comme ce que vous tapez vous-même."),
+                .child(assistant::WHERE_IT_GOES)
+                .child(assistant::WHAT_IT_MAY_READ),
         );
         let choices: AnyElement = if admin {
             col()
