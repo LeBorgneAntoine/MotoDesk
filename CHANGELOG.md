@@ -37,6 +37,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Réseau local : un poste dont l'horloge avait de l'avance ne fait plus gagner ses modifications sur celles, plus tardives, des autres postes, qui restaient alors chacun avec sa valeur. Une modification est datée après toutes celles que le poste connaît déjà pour la même fiche, et deux postes dont l'horloge diffère de plus de 5 minutes, qui n'échangeaient plus rien en silence, sont signalés dans la cloche avec l'écart.
 - Aide : les textes ne parlent plus de « Motogest », l’ancien nom, et sont réécrits en trois pages : « Bien démarrer », « Les écrans » et « En cas de problème ».
 - Un atelier neuf imprime devis et factures sans avoir d'abord ouvert l'écran Modèles. Les modèles de base supprimés ou archivés ne reviennent pas d'eux-mêmes, et tous les postes d'un réseau partagent les mêmes.
 - Ticket de caisse : la TVA est détaillée par taux (base HT, TVA, TTC), et une entreprise en franchise y imprime sa mention (« TVA non applicable, art. 293 B du CGI »), avec un seul total et sans taux ni montant de TVA.

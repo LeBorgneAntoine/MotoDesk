@@ -46,16 +46,20 @@ pub async fn append_in_tx(
     // rename undo a price changed on another PC a moment earlier (the row sent still
     // carried the price it last saw).
     let own_stamps = field_meta.is_none() && op == OpKind::Update;
+    // The change is dated after every change already known for the record, whatever this PC's
+    // clock says. Another PC's clock may have been ahead when it wrote: its changes are dated in
+    // this one's future, and a change dated "now" would lose to them on every other PC, while
+    // staying the truth here.
+    let created_at = dated_after_what_is_known(tx, entity_type, entity_id).await?;
     let meta = match field_meta {
         Some(meta) => meta,
         None if op == OpKind::Update => {
             let before = announced_state(tx, entity_type, entity_id).await?;
-            changed_stamps(before.as_ref(), &payload, device_id, Utc::now())
+            changed_stamps(before.as_ref(), &payload, device_id, created_at)
         }
-        None => stamps_for_payload(&payload, device_id, Utc::now()),
+        None => stamps_for_payload(&payload, device_id, created_at),
     };
     let id = Uuid::new_v4();
-    let created_at = Utc::now();
 
     let seq = db::next_seq(tx, device_id).await?;
     sqlx::query(
@@ -106,7 +110,8 @@ pub async fn append_delete(
     entity_id: Uuid,
 ) -> LocalResult<()> {
     let payload = serde_json::json!({ "id": entity_id.to_string() });
-    let meta = stamps_for_payload(&payload, device_id, Utc::now());
+    let at = dated_after_what_is_known(tx, entity_type, entity_id).await?;
+    let meta = stamps_for_payload(&payload, device_id, at);
     let seq = db::next_seq(tx, device_id).await?;
     sqlx::query(
         r#"
@@ -122,10 +127,35 @@ pub async fn append_delete(
     .bind(OpKind::Delete.as_str())
     .bind(serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()))
     .bind(serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into()))
-    .bind(Utc::now().to_rfc3339())
+    .bind(at.to_rfc3339())
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// When a new change to a record is dated: now, unless this PC already holds a change to it dated
+/// later (written by a PC whose clock was ahead), in which case a moment after that one. The two
+/// PCs then agree on which came last, as long as every PC does this.
+async fn dated_after_what_is_known(
+    conn: &mut sqlx::SqliteConnection,
+    entity_type: EntityType,
+    entity_id: Uuid,
+) -> LocalResult<chrono::DateTime<Utc>> {
+    let now = Utc::now();
+    let dated: Vec<(String,)> = sqlx::query_as("SELECT created_at FROM change_log WHERE entity_type = $1 AND entity_id = $2")
+        .bind(entity_type.as_str())
+        .bind(entity_id.to_string())
+        .fetch_all(conn)
+        .await?;
+    let latest = dated
+        .iter()
+        .filter_map(|(at,)| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .max();
+    Ok(match latest {
+        Some(latest) if latest >= now => latest + chrono::Duration::milliseconds(1),
+        _ => now,
+    })
 }
 
 /// What this device last knew of a row, rebuilt from the changes it holds for it: the

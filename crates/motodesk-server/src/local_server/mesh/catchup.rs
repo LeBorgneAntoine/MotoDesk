@@ -105,7 +105,15 @@ pub(crate) fn seal_request(secret: &str, fields: serde_json::Map<String, Value>)
 
 /// A peer's answer, opened.
 pub(crate) fn open_reply(secret: &str, body: Value) -> LocalResult<serde_json::Map<String, Value>> {
-    Ok(transport::open(secret, Kind::Reply, &body)?.0)
+    match transport::open(secret, Kind::Reply, &body) {
+        Ok((fields, _)) => Ok(fields),
+        Err(refused) => {
+            if let Some(gap) = transport::clock_gap(secret, Kind::Reply, &body) {
+                super::note_clock_gap(gap);
+            }
+            Err(refused)
+        }
+    }
 }
 
 pub(crate) async fn secret_of(state: &SharedState) -> LocalResult<String> {

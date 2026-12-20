@@ -51,7 +51,7 @@ fn cipher(secret: &str) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(&key).expect("32-byte key")
 }
 
-fn seal_at(secret: &str, kind: Kind, fields: Map<String, Value>, ts: i64) -> Value {
+pub(crate) fn seal_at(secret: &str, kind: Kind, fields: Map<String, Value>, ts: i64) -> Value {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
     let plain = json!({ "ts": ts, "f": fields }).to_string();
@@ -65,9 +65,9 @@ pub fn seal(secret: &str, kind: Kind, fields: Map<String, Value>) -> Value {
     seal_at(secret, kind, fields, chrono::Utc::now().timestamp())
 }
 
-/// A message's fields and its nonce, if it was sealed with this secret, in this direction,
-/// recently. Anything else is refused without saying why.
-pub fn open(secret: &str, kind: Kind, message: &Value) -> LocalResult<(Map<String, Value>, String)> {
+/// A message opened with this secret, in this direction, whenever it was sent: what was sealed,
+/// the time it says, and its nonce.
+fn unseal(secret: &str, kind: Kind, message: &Value) -> LocalResult<(Value, i64, String)> {
     let refused = || LocalError::Unauthorized;
     if message.get("p").and_then(Value::as_u64) != Some(u64::from(PROTOCOL)) {
         return Err(refused());
@@ -82,15 +82,31 @@ pub fn open(secret: &str, kind: Kind, message: &Value) -> LocalResult<(Map<Strin
     let plain = cipher(secret)
         .decrypt(Nonce::from_slice(nonce), Payload { msg: sealed, aad: kind.label() })
         .map_err(|_| refused())?;
-    let mut value: Value = serde_json::from_slice(&plain).map_err(|_| refused())?;
+    let value: Value = serde_json::from_slice(&plain).map_err(|_| refused())?;
     let ts = value.get("ts").and_then(Value::as_i64).ok_or_else(refused)?;
+    Ok((value, ts, hex::encode(nonce)))
+}
+
+/// A message's fields and its nonce, if it was sealed with this secret, in this direction,
+/// recently. Anything else is refused without saying why.
+pub fn open(secret: &str, kind: Kind, message: &Value) -> LocalResult<(Map<String, Value>, String)> {
+    let (mut value, ts, nonce) = unseal(secret, kind, message)?;
     if !timestamp_fresh(ts, chrono::Utc::now().timestamp()) {
-        return Err(refused());
+        return Err(LocalError::Unauthorized);
     }
     match value.get_mut("f").map(Value::take) {
-        Some(Value::Object(fields)) => Ok((fields, hex::encode(nonce))),
-        _ => Err(refused()),
+        Some(Value::Object(fields)) => Ok((fields, nonce)),
+        _ => Err(LocalError::Unauthorized),
     }
+}
+
+/// By how many seconds the clock of the PC that sealed a message was ahead of this one's
+/// (negative: behind), when the message is genuine and [`open`] refused it for that alone.
+/// The network is told so instead of leaving a PC cut off without a word.
+pub fn clock_gap(secret: &str, kind: Kind, message: &Value) -> Option<i64> {
+    let (_, ts, _) = unseal(secret, kind, message).ok()?;
+    let now = chrono::Utc::now().timestamp();
+    (!timestamp_fresh(ts, now)).then_some(ts - now)
 }
 
 #[cfg(test)]
@@ -107,6 +123,24 @@ mod tests {
         assert_eq!(open("network secret", Kind::Request, &sent).unwrap().0, fields());
         assert!(open("another secret", Kind::Request, &sent).is_err());
         assert!(open("network secret", Kind::Reply, &sent).is_err());
+    }
+
+    #[test]
+    fn a_message_refused_for_the_senders_clock_says_by_how_much_it_is_off() {
+        let now = chrono::Utc::now().timestamp();
+        let hour_ahead = seal_at("s", Kind::Request, fields(), now + 3_600);
+        assert!(open("s", Kind::Request, &hour_ahead).is_err());
+        let gap = clock_gap("s", Kind::Request, &hour_ahead).unwrap();
+        assert!((3_598..=3_602).contains(&gap), "{gap}");
+        let day_behind = seal_at("s", Kind::Reply, fields(), now - 86_400);
+        let gap = clock_gap("s", Kind::Reply, &day_behind).unwrap();
+        assert!((-86_402..=-86_398).contains(&gap), "{gap}");
+
+        // A message nobody is to read, or sent in time, says nothing of any clock.
+        assert_eq!(clock_gap("another secret", Kind::Request, &hour_ahead), None);
+        assert_eq!(clock_gap("s", Kind::Reply, &hour_ahead), None);
+        assert_eq!(clock_gap("s", Kind::Request, &seal("s", Kind::Request, fields())), None);
+        assert_eq!(clock_gap("s", Kind::Request, &json!({ "p": PROTOCOL, "box": "x" })), None);
     }
 
     #[test]

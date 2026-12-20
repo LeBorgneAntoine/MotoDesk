@@ -81,6 +81,27 @@ pub async fn other_version_count() -> usize {
     other_version().read().await.values().filter(|seen| seen.elapsed() < PEER_TTL * 2).count()
 }
 
+/// How long a PC's clock is told to be off after a message was last refused for it: the refusals
+/// come with every exchange, so they stop coming once the clock is right.
+const CLOCK_GAP_TTL: Duration = Duration::from_secs(600);
+
+/// By how many seconds, and when, another PC of the shop was last found with a clock too far from
+/// this one's for its messages to be accepted (`transport::clock_gap`). It is cut off from this
+/// PC until the clocks agree; the screens say so.
+static CLOCK_GAP: std::sync::Mutex<Option<(i64, Instant)>> = std::sync::Mutex::new(None);
+
+/// A message of the shop was refused because the clock of the PC that sent it is `seconds` ahead
+/// of this one's (negative: behind).
+pub fn note_clock_gap(seconds: i64) {
+    *CLOCK_GAP.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((seconds, Instant::now()));
+}
+
+/// The gap last found, while it is recent.
+pub fn clock_gap_secs() -> Option<i64> {
+    let held = *CLOCK_GAP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    held.filter(|(_, at)| at.elapsed() < CLOCK_GAP_TTL).map(|(seconds, _)| seconds)
+}
+
 /// Whether an announced `version` is the one this build speaks.
 fn speaks_our_version(announced: Option<&str>) -> bool {
     announced.and_then(|v| v.parse::<u32>().ok()) == Some(transport::PROTOCOL)

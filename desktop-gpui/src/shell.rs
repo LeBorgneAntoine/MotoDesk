@@ -116,6 +116,26 @@ pub struct Shell {
     _subscriptions: Vec<Subscription>,
 }
 
+/// How far off a clock is, as a person says it: minutes up to two hours, then hours, then days.
+fn gap_text(seconds: i64) -> String {
+    let seconds = seconds.unsigned_abs();
+    match seconds {
+        s if s < 2 * 3_600 => format!("{} min", (s + 30) / 60),
+        s if s < 48 * 3_600 => format!("{} h", (s + 1_800) / 3_600),
+        s => format!("{} jours", (s + 43_200) / 86_400),
+    }
+}
+
+/// What to tell when another PC's clock is too far from this one's for the two to exchange.
+fn clock_gap_message(gap: i64) -> String {
+    let which = if gap > 0 { "d'avance" } else { "de retard" };
+    format!(
+        "Un autre poste a {} {which} sur celui-ci. Au-delà de 5 minutes d'écart, les deux n'échangent plus rien. \
+         Réglez la date et l'heure de Windows (Paramètres › Heure et langue › Régler l'heure automatiquement) sur chaque poste.",
+        gap_text(gap)
+    )
+}
+
 /// One line for each thing changed, the latest time of each, then what to do about it.
 fn access_changes_message(changes: &[AccessChange]) -> String {
     let mut lines: Vec<(AccessChangeKind, &str, &str)> = Vec::new();
@@ -589,6 +609,9 @@ impl Shell {
                 if other > 1 { "eux" } else { "lui" }
             )));
         }
+        if let Some(gap) = self.mesh.clock_gap_secs {
+            notices.push(Notification::new("network.clock", Status::Warning, "L'heure de deux postes ne concorde pas").body(clock_gap_message(gap)));
+        }
         // A newer version, for those who can install it. « Plus tard » brings it back tomorrow.
         let waiting = UpdateState::global(cx).read(cx).notice().map(|update| update.version.clone());
         if let Some(version) = waiting.filter(|_| is_admin) {
@@ -922,6 +945,17 @@ mod tests {
         assert_eq!(lines[0], "Le mot de passe de « camille » a été changé (reçu le 20/11/2026).");
         assert_eq!(lines[1], "« lea » est maintenant administrateur (reçu le 19/11/2026).");
         assert_eq!(lines[2], "La clé de récupération a été remplacée (reçu le 20/11/2026).");
+    }
+
+    #[test]
+    fn a_clock_that_is_off_is_told_in_the_unit_that_fits() {
+        assert_eq!(super::gap_text(301), "5 min");
+        assert_eq!(super::gap_text(-1_800), "30 min");
+        assert_eq!(super::gap_text(2 * 3_600), "2 h");
+        assert_eq!(super::gap_text(-20 * 3_600), "20 h");
+        assert_eq!(super::gap_text(30 * 86_400), "30 jours");
+        assert!(super::clock_gap_message(900).starts_with("Un autre poste a 15 min d'avance sur celui-ci."));
+        assert!(super::clock_gap_message(-900).starts_with("Un autre poste a 15 min de retard sur celui-ci."));
     }
 
     #[test]
