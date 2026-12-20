@@ -454,3 +454,22 @@ async fn an_access_changed_on_another_pc_is_said_until_an_administrator_has_seen
     let on_b = access_changes::pending(&b.db).await.unwrap();
     assert_eq!(on_b.iter().map(|change| (change.kind, change.name.as_str())).collect::<Vec<_>>(), vec![(Change::AdminRemoved, "lea")]);
 }
+
+/// A PC whose clock is too far from this one's is cut off from it: it is told so, with the gap,
+/// where it used to be a bare refusal.
+#[tokio::test]
+async fn a_pc_refused_for_its_clock_is_told_by_how_much_it_is_off() {
+    let (a, peer_a, _) = network_of_one().await;
+    let secret = catchup::secret_of(&a).await.unwrap();
+    let fields = json!({ "vv": {}, "limit": 10 }).as_object().unwrap().clone();
+    let half_an_hour_ahead = transport::seal_at(&secret, Kind::Request, fields, chrono::Utc::now().timestamp() + 1_800);
+    let r = reqwest::Client::new()
+        .post(format!("http://{}:{}/mesh/pull", peer_a.host, peer_a.port))
+        .json(&half_an_hour_ahead)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let gap = mesh::clock_gap_secs().expect("the refusal was noted");
+    assert!((1_798..=1_802).contains(&gap), "{gap}");
+}

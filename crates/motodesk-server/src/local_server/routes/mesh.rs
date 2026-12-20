@@ -55,7 +55,15 @@ async fn open_request(
     let Some(secret) = secret.filter(|s| !s.is_empty()) else {
         return Err(LocalError::Unauthorized);
     };
-    let (fields, nonce) = transport::open(&secret, Kind::Request, body)?;
+    let (fields, nonce) = match transport::open(&secret, Kind::Request, body) {
+        Ok(opened) => opened,
+        Err(refused) => {
+            if let Some(gap) = transport::clock_gap(&secret, Kind::Request, body) {
+                mesh::note_clock_gap(gap);
+            }
+            return Err(refused);
+        }
+    };
     if !state.mesh_nonces.accept(&nonce).await {
         return Err(LocalError::Unauthorized);
     }
@@ -201,6 +209,7 @@ async fn status(State(state): State<SharedState>) -> LocalResult<Json<serde_json
         "peer_count": peers.len(),
         "peers": peers.clone(),
         "other_version_count": mesh::other_version_count().await,
+        "clock_gap_secs": mesh::clock_gap_secs(),
         "needs_reconnect": mesh::needs_reconnect(&state).await,
         "behind_count": mesh::behind_count(&state).await,
     })))

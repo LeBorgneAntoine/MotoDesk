@@ -6,7 +6,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
 use motodesk_core::entity::EntityType;
-use motodesk_core::sync::{ChangeLogEntry, OpKind};
+use motodesk_core::sync::{ChangeLogEntry, FieldStamp, OpKind};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -570,4 +570,60 @@ async fn a_starter_deleted_elsewhere_is_not_brought_back_by_a_new_pc() {
     give_itself_a_starter(&b).await;
     assert!(held(&b).await.2, "deleted as soon as it is made");
     assert_eq!(count(&b, "SELECT COUNT(*) FROM sync_deferred").await, 0);
+}
+
+/// A PC whose clock was a month ahead wrote a setting. Later, with every clock right, the shop
+/// changes it on another PC. That change used to be refused by the PCs holding the later date,
+/// and the shop printed two different cities for good.
+#[tokio::test]
+async fn a_change_made_after_a_clock_was_ahead_stands_on_every_pc() {
+    let (a, peer_a, b) = two_pcs().await;
+    let wrong_clock = Uuid::new_v4();
+    let ahead = setting_op(wrong_clock, 1, OpKind::Update, 60 * 24 * 30, "Nantes");
+    mesh::apply_batch(&a, vec![ahead.clone()]).await.unwrap();
+    mesh::apply_batch(&b, vec![ahead]).await.unwrap();
+
+    set_city(&b, "Vannes").await;
+    catchup::pull_from(&a, &serve(&b).await).await.unwrap();
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(city(&a).await.as_deref(), Some("Vannes"));
+    assert_eq!(city(&b).await.as_deref(), Some("Vannes"));
+
+    // A reset is a change too.
+    reset_city(&a).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(city(&b).await, None);
+}
+
+async fn product_name(pc: &SharedState, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT name FROM products WHERE id = $1").bind(id.to_string()).fetch_one(&pc.db).await.unwrap()
+}
+
+/// The same for a record: its fields carry their own dates.
+#[tokio::test]
+async fn a_record_edited_after_a_clock_was_ahead_is_the_same_on_every_pc() {
+    let (a, peer_a, b) = two_pcs().await;
+    let oil = announced_product(&a, 10).await;
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+
+    let wrong_clock = Uuid::new_v4();
+    let month = Utc::now() + chrono::Duration::days(30);
+    let mut ahead = op(wrong_clock, 1, EntityType::Product, oil, json!({ "id": oil.to_string(), "name": "Huile BIO" }));
+    ahead.op = OpKind::Update;
+    ahead.created_at = month;
+    ahead.field_meta = [("name".to_string(), FieldStamp::new(month, wrong_clock))].into();
+    mesh::apply_batch(&a, vec![ahead.clone()]).await.unwrap();
+    mesh::apply_batch(&b, vec![ahead]).await.unwrap();
+    assert_eq!((product_name(&a, oil).await, product_name(&b, oil).await), ("Huile BIO".into(), "Huile BIO".into()));
+
+    // The shop renames it on B, with a right clock.
+    sqlx::query("UPDATE products SET name = 'Huile 5W' WHERE id = $1").bind(oil.to_string()).execute(&b.db).await.unwrap();
+    let device = b.device_id().await.unwrap();
+    sync_log::append(&b.db, device, EntityType::Product, oil, OpKind::Update, json!({ "id": oil.to_string(), "name": "Huile 5W" }), None)
+        .await
+        .unwrap();
+    catchup::pull_from(&a, &serve(&b).await).await.unwrap();
+    assert_eq!(product_name(&a, oil).await, "Huile 5W");
+    assert_eq!(product_name(&b, oil).await, "Huile 5W");
+    assert_eq!(refused(&a).await, Vec::<String>::new());
 }

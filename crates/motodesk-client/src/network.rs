@@ -11,6 +11,9 @@ use crate::session::Client;
 #[serde(default)]
 pub struct MeshStatus {
     pub peer_count: i64,
+    /// By how many seconds another PC's clock was lately found ahead of this one's (negative:
+    /// behind), too far for its messages to be accepted: it exchanges nothing with this one.
+    pub clock_gap_secs: Option<i64>,
     /// PCs of the shop seen running another version: they cannot exchange with this one.
     pub other_version_count: i64,
     /// This PC holds an old network key, or none: it has to be reconnected.
