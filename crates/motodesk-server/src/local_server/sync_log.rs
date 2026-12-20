@@ -59,6 +59,10 @@ pub async fn append_in_tx(
         }
         None => stamps_for_payload(&payload, device_id, created_at),
     };
+    // A creation says nothing in its stamps that its date and author do not: every field was
+    // written together, by this PC. They were 64% of the log, and every PC rebuilds them from the
+    // change's own date and author (`motodesk_sync::merge`), so they are not stored or sent.
+    let meta = if op == OpKind::Insert && written_all_at_once(&meta, device_id) { FieldMetaMap::new() } else { meta };
     let id = Uuid::new_v4();
 
     let seq = db::next_seq(tx, device_id).await?;
@@ -131,6 +135,16 @@ pub async fn append_delete(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Whether every field was stamped by `device_id`, at the same moment: what a creation looks
+/// like, and what the other PCs rebuild from the change's author and date.
+fn written_all_at_once(meta: &FieldMetaMap, device_id: Uuid) -> bool {
+    let mut moments = meta.values().map(|stamp| (stamp.updated_at, stamp.device_id));
+    match moments.next() {
+        None => true,
+        Some((at, by)) => by == device_id && moments.all(|other| other == (at, by)),
+    }
 }
 
 /// When a new change to a record is dated: now, unless this PC already holds a change to it dated

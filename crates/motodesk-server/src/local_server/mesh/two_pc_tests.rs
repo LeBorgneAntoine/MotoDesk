@@ -627,3 +627,78 @@ async fn a_record_edited_after_a_clock_was_ahead_is_the_same_on_every_pc() {
     assert_eq!(product_name(&b, oil).await, "Huile 5W");
     assert_eq!(refused(&a).await, Vec::<String>::new());
 }
+
+async fn stored_stamps(pc: &SharedState, entity: Uuid) -> String {
+    sqlx::query_scalar("SELECT field_meta FROM change_log WHERE entity_id = $1 AND op = 'insert'")
+        .bind(entity.to_string())
+        .fetch_one(&pc.db)
+        .await
+        .unwrap()
+}
+
+/// A creation's stamps are its date and author, repeated for every field: the log keeps none, and
+/// the PC that receives it works them out again, so an older edit from elsewhere still loses to it.
+#[tokio::test]
+async fn a_creation_is_kept_and_sent_without_stamps_and_the_other_pcs_work_them_out() {
+    let (a, peer_a, b) = two_pcs().await;
+    let oil = announced_product(&a, 10).await;
+    assert_eq!(stored_stamps(&a, oil).await, "{}");
+
+    catchup::pull_from(&b, &peer_a).await.unwrap();
+    assert_eq!(product_name(&b, oil).await, "Huile");
+    // It reaches B as it is kept on A, and is kept so on B too (B relays it to a third PC).
+    assert_eq!(stored_stamps(&b, oil).await, "{}");
+
+    let created: String = sqlx::query_scalar("SELECT created_at FROM change_log WHERE entity_id = $1").bind(oil.to_string()).fetch_one(&a.db).await.unwrap();
+    let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap().with_timezone(&Utc);
+    let kept: String = sqlx::query_scalar("SELECT field_meta FROM products WHERE id = $1").bind(oil.to_string()).fetch_one(&b.db).await.unwrap();
+    let kept: motodesk_core::sync::FieldMetaMap = serde_json::from_str(&kept).unwrap();
+    let a_device = a.device_id().await.unwrap();
+    assert_eq!(kept.get("name"), Some(&FieldStamp::new(created, a_device)));
+    assert!(kept.contains_key("stock_milli"));
+
+    // A rename made before the creation, by a PC that learnt of it late, does not undo it.
+    let elsewhere = Uuid::new_v4();
+    let mut old = op(elsewhere, 1, EntityType::Product, oil, json!({ "id": oil.to_string(), "name": "Ancien" }));
+    old.op = OpKind::Update;
+    old.created_at = created - chrono::Duration::days(1);
+    old.field_meta = [("name".to_string(), FieldStamp::new(old.created_at, elsewhere))].into();
+    mesh::apply_batch(&b, vec![old]).await.unwrap();
+    assert_eq!(product_name(&b, oil).await, "Huile");
+    // And one made after it does.
+    let mut newer = op(elsewhere, 2, EntityType::Product, oil, json!({ "id": oil.to_string(), "name": "Huile 5W" }));
+    newer.op = OpKind::Update;
+    newer.created_at = created + chrono::Duration::seconds(5);
+    newer.field_meta = [("name".to_string(), FieldStamp::new(newer.created_at, elsewhere))].into();
+    mesh::apply_batch(&b, vec![newer]).await.unwrap();
+    assert_eq!(product_name(&b, oil).await, "Huile 5W");
+    assert_eq!(refused(&b).await, Vec::<String>::new());
+}
+
+/// Only what the rebuilt stamps would say is left out: a creation that carries the work of
+/// several PCs keeps its stamps.
+#[tokio::test]
+async fn a_creation_stamped_by_several_pcs_keeps_its_stamps() {
+    let (a, _, _) = two_pcs().await;
+    let id = Uuid::new_v4();
+    let device = a.device_id().await.unwrap();
+    let other = Uuid::new_v4();
+    let now = Utc::now();
+    let meta: motodesk_core::sync::FieldMetaMap =
+        [("name".to_string(), FieldStamp::new(now, device)), ("sku".to_string(), FieldStamp::new(now, other))].into();
+    sync_log::append(&a.db, device, EntityType::Product, id, OpKind::Insert, json!({ "id": id.to_string(), "name": "A", "sku": "B" }), Some(meta))
+        .await
+        .unwrap();
+    let kept: motodesk_core::sync::FieldMetaMap = serde_json::from_str(&stored_stamps(&a, id).await).unwrap();
+    assert_eq!(kept.len(), 2);
+
+    // The same PC, at two moments, is not "all at once" either.
+    let id = Uuid::new_v4();
+    let meta: motodesk_core::sync::FieldMetaMap =
+        [("name".to_string(), FieldStamp::new(now, device)), ("sku".to_string(), FieldStamp::new(now + chrono::Duration::seconds(1), device))].into();
+    sync_log::append(&a.db, device, EntityType::Product, id, OpKind::Insert, json!({ "id": id.to_string(), "name": "A", "sku": "B" }), Some(meta))
+        .await
+        .unwrap();
+    let kept: motodesk_core::sync::FieldMetaMap = serde_json::from_str(&stored_stamps(&a, id).await).unwrap();
+    assert_eq!(kept.len(), 2);
+}
