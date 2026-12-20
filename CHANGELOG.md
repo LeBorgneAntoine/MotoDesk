@@ -37,6 +37,7 @@ projet suit le [versionnage sémantique](https://semver.org/lang/fr/).
 - Workflow de publication : un tag `vX.Y.Z` construit l'installateur et prépare une version brouillon.
 
 ### Corrigé
+- Le journal des modifications d'un poste, qui garde tout l'historique de l'atelier, grossit environ des deux tiers moins vite : une création ne mémorise plus la date et l'auteur de chacun de ses champs, que les autres postes retrouvent d'eux-mêmes. Les créations déjà faites ne changent pas.
 - Réseau local : un poste dont l'horloge avait de l'avance ne fait plus gagner ses modifications sur celles, plus tardives, des autres postes, qui restaient alors chacun avec sa valeur. Une modification est datée après toutes celles que le poste connaît déjà pour la même fiche, et deux postes dont l'horloge diffère de plus de 5 minutes, qui n'échangeaient plus rien en silence, sont signalés dans la cloche avec l'écart.
 - Aide : les textes ne parlent plus de « Motogest », l’ancien nom, et sont réécrits en trois pages : « Bien démarrer », « Les écrans » et « En cas de problème ».
 - Un atelier neuf imprime devis et factures sans avoir d'abord ouvert l'écran Modèles. Les modèles de base supprimés ou archivés ne reviennent pas d'eux-mêmes, et tous les postes d'un réseau partagent les mêmes.
